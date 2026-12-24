@@ -1,0 +1,21 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { validMessage, validNickname, validUserId } from "../server/validation.js";
+
+test("nickname validation trims and normalizes whitespace", () => {
+  assert.equal(validNickname("  Noor   Chat "), "Noor Chat");
+  assert.equal(validNickname("x"), null);
+  assert.equal(validNickname("a".repeat(33)), null);
+  assert.equal(validNickname("Noor\nChat"), null);
+});
+
+test("message validation rejects empty and oversized messages", () => {
+  assert.equal(validMessage("  hello  "), "hello");
+  assert.equal(validMessage("  "), null);
+  assert.equal(validMessage("a".repeat(2001)), null);
+});
+
+test("user ids must be UUIDs", () => {
+  assert.equal(validUserId("123e4567-e89b-42d3-a456-426614174000"), true);
+  assert.equal(validUserId("../adminxtream"), false);
+});

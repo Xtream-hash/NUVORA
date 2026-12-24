@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#111827">
+    <link rel="icon" href="/icon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/styles.css">
+    <title>Noor Chat · Admin</title>
+  </head>
+  <body class="admin-body">
+    <main class="admin-shell">
+      <header class="admin-topbar">
+        <a class="brand" href="/"><span class="brand-mark">n</span><span>Noor<span class="brand-light">Chat</span></span></a>
+        <span class="admin-badge">ADMIN</span>
+      </header>
+      <section id="admin-login" class="admin-login">
+        <div class="admin-login-card">
+          <div class="admin-lock">⌑</div>
+          <p class="eyebrow">RESTRICTED AREA</p>
+          <h1>Admin access</h1>
+          <p class="subtle">Enter the admin token configured for this server.</p>
+          <form id="admin-login-form" class="stack">
+            <label for="admin-token">Admin token</label>
+            <input id="admin-token" type="password" autocomplete="current-password" required>
+            <button class="button primary" type="submit">Unlock dashboard <span aria-hidden="true">→</span></button>
+            <p id="admin-login-error" class="error-message" role="alert"></p>
+          </form>
+        </div>
+      </section>
+      <section id="admin-dashboard" class="admin-dashboard hidden">
+        <div class="admin-heading">
+          <div><p class="eyebrow">NOOR CHAT CONTROL ROOM</p><h1>Community overview</h1></div>
+          <button id="admin-logout" class="button quiet" type="button">Lock dashboard</button>
+        </div>
+        <div class="admin-disclosure"><strong>Message access:</strong> this app does not use end-to-end encryption. Admins with this token can read stored messages. Treat the token as a password and do not share it.</div>
+        <div class="admin-columns">
+          <section class="admin-panel">
+            <div class="admin-panel-heading"><div><h2>People</h2><p>Recently active Noor Chat accounts</p></div><span id="admin-user-count" class="count-pill">0</span></div>
+            <div id="admin-users" class="admin-users"></div>
+          </section>
+          <section class="admin-panel admin-messages-panel">
+            <div class="admin-panel-heading"><div><h2 id="admin-message-title">Conversations</h2><p id="admin-message-subtitle">Choose a person to review their recent messages</p></div></div>
+            <div id="admin-messages" class="admin-messages"><div class="admin-empty">Select an account to view conversations.</div></div>
+          </section>
+        </div>
+        <p id="admin-error" class="error-message" role="alert"></p>
+      </section>
+    </main>
+    <script src="/admin.js" defer></script>
+  </body>
+</html>

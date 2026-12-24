@@ -9,10 +9,25 @@ export function validNickname(value) {
   return nickname;
 }
 
+export function normalizeUsername(value) {
+  if (typeof value !== "string") return null;
+  const username = value.trim().toLowerCase();
+  if (username.length < 5 || username.length > 32) return null;
+  if (!/^[a-z]{4,}[a-z0-9_]*$/.test(username) || !/\d/.test(username)) return null;
+  return username;
+}
+
 export function validMessage(value) {
   if (typeof value !== "string") return null;
   const body = value.trim();
   if (body.length === 0 || body.length > 2000) return null;
+  return body;
+}
+
+export function validReport(value) {
+  if (typeof value !== "string") return null;
+  const body = value.trim();
+  if (body.length < 10 || body.length > 2000) return null;
   return body;
 }
 

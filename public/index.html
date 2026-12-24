@@ -6,7 +6,7 @@
     <meta name="theme-color" content="#111827">
     <meta name="description" content="Private one-to-one conversations on Noor Chat.">
     <link rel="manifest" href="/manifest.webmanifest">
-    <link rel="icon" href="/icon.svg" type="image/svg+xml">
+    <link rel="icon" href="/app-icon.png" type="image/png">
     <link rel="stylesheet" href="/styles.css">
     <title>Noor Chat</title>
   </head>
@@ -22,8 +22,16 @@
           <p class="subtle">Choose a nickname to create your chat link. No phone number or email needed.</p>
         </div>
         <form id="create-account-form" class="stack">
-          <label for="nickname">Your nickname</label>
+          <label for="username">Username</label>
+          <input id="username" name="username" minlength="5" maxlength="32" placeholder="e.g. noor7" autocomplete="username" autocapitalize="none" required>
+          <p id="username-status" class="field-status" role="status"></p>
+          <label for="nickname">Display nickname</label>
           <input id="nickname" name="nickname" minlength="2" maxlength="32" placeholder="e.g. Noor" autocomplete="nickname" required>
+          <div class="consent-stack">
+            <label><input id="terms-accepted" type="checkbox" required> I accept the <a href="/terms" target="_blank" rel="noopener">Terms of Use</a>.</label>
+            <label><input id="privacy-accepted" type="checkbox" required> I accept the <a href="/privacy" target="_blank" rel="noopener">Privacy Policy</a>.</label>
+            <label><input id="guidelines-accepted" type="checkbox" required> I accept the <a href="/guidelines" target="_blank" rel="noopener">Community Guidelines</a>.</label>
+          </div>
           <button class="button primary" type="submit">Create my chat space <span aria-hidden="true">→</span></button>
           <p id="onboarding-error" class="error-message" role="alert"></p>
         </form>
@@ -58,7 +66,7 @@
 
         <form id="search-form" class="search-wrap">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
-          <input id="search-input" placeholder="Search a chat link or ID" aria-label="Search chat link or ID" autocomplete="off">
+          <input id="search-input" placeholder="Search username or chat link" aria-label="Search username or chat link" autocomplete="off">
           <button type="submit" aria-label="Search">↵</button>
         </form>
         <p id="search-error" class="sidebar-error" role="alert"></p>
@@ -91,9 +99,13 @@
             <button id="peer-link" class="icon-button" type="button" title="Copy chat link" aria-label="Copy this person's chat link">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.07 0l3-3A5 5 0 0 0 13 2.93l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.07 0l-3 3A5 5 0 0 0 11 21.07l1.71-1.71"/></svg>
             </button>
+            <button id="report-peer" class="icon-button" type="button" title="Report this account" aria-label="Report this account">!</button>
           </header>
           <div id="message-list" class="message-list" aria-live="polite"></div>
           <form id="message-form" class="composer">
+            <button id="image-button" class="composer-button" type="button" title="Share an image" aria-label="Share an image">▧</button>
+            <input id="image-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" hidden>
+            <button id="voice-button" class="composer-button" type="button" title="Record voice message" aria-label="Record voice message">●</button>
             <textarea id="message-input" rows="1" maxlength="2000" placeholder="Write a message..." aria-label="Write a message"></textarea>
             <span id="character-count" class="character-count"></span>
             <button class="send-button" type="submit" aria-label="Send message">

@@ -6,7 +6,12 @@ import path from "node:path";
 import express from "express";
 import pg from "pg";
 import { Server as SocketServer } from "socket.io";
-import { validMessage, validNickname, validUserId } from "./server/validation.js";
+import {
+  normalizeUsername,
+  validMessage,
+  validReport,
+  validUserId,
+} from "./server/validation.js";
 
 const { Pool } = pg;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -29,8 +34,17 @@ const server = createServer(app);
 const io = new SocketServer(server, { serveClient: true });
 const publicDir = path.join(__dirname, "public");
 const hashToken = (token) => createHash("sha256").update(token).digest("hex");
+const adminLoginAttempts = new Map();
+const userActionAttempts = new Map();
+const adminSessionCookie = "noor_admin_session";
+const adminSessionLifetimeMs = 60 * 60 * 1000;
+const mediaTypes = {
+  image: new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]),
+  voice: new Set(["audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/wav"]),
+};
 
 app.disable("x-powered-by");
+app.set("trust proxy", 1);
 app.use("/api", (_req, res, next) => {
   res.set("Cache-Control", "no-store");
   next();
@@ -40,12 +54,13 @@ app.use((req, res, next) => {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "X-Frame-Options": "DENY",
+    "Permissions-Policy": "camera=(), geolocation=(), payment=()",
     "Content-Security-Policy":
-      "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+    "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; media-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
   });
   next();
 });
-app.use(express.json({ limit: "16kb" }));
+app.use(express.json({ limit: "8mb" }));
 
 function bearerToken(req) {
   const value = req.get("authorization") || "";
@@ -55,7 +70,7 @@ function bearerToken(req) {
 async function findUserByToken(token) {
   if (!token || token.length > 256) return null;
   const { rows } = await pool.query(
-    "SELECT id, nickname, banned FROM users WHERE token_hash = $1",
+    "SELECT id, username, nickname, banned FROM users WHERE token_hash = $1",
     [hashToken(token)],
   );
   return rows[0] || null;
@@ -80,15 +95,73 @@ function equalSecret(left, right) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function requireAdmin(req, res, next) {
-  const configuredToken = process.env.ADMIN_API_TOKEN;
-  if (!configuredToken) {
-    return res.status(503).json({ error: "Admin access is not configured on this server." });
+function getClientKey(req) {
+  return req.ip || req.socket.remoteAddress || "unknown";
+}
+
+function loginRateLimit(req, res, next) {
+  const now = Date.now();
+  const key = getClientKey(req);
+  let attempt = adminLoginAttempts.get(key);
+  if (!attempt || attempt.resetAt <= now) {
+    attempt = { failures: 0, resetAt: now + 15 * 60 * 1000 };
+    adminLoginAttempts.set(key, attempt);
   }
-  if (!equalSecret(req.get("x-admin-token") || "", configuredToken)) {
-    return res.status(401).json({ error: "The admin token is invalid." });
+  if (adminLoginAttempts.size > 10000) {
+    for (const [ip, value] of adminLoginAttempts) {
+      if (value.resetAt <= now) adminLoginAttempts.delete(ip);
+    }
   }
+  if (attempt.failures >= 5) {
+    return res.status(429).json({ error: "Too many login attempts. Please wait 15 minutes." });
+  }
+  req.loginAttempt = attempt;
   next();
+}
+
+function sameOrigin(req) {
+  const origin = req.get("origin");
+  const fetchSite = req.get("sec-fetch-site");
+  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") return false;
+  if (!origin) return !fetchSite || fetchSite === "same-origin";
+  return origin === `${req.protocol}://${req.get("host")}`;
+}
+
+async function requireAdmin(req, res, next) {
+  if (!sameOrigin(req)) return res.status(403).json({ error: "Cross-origin admin requests are not allowed." });
+  const token = (req.get("cookie") || "")
+    .split(";")
+    .map((part) => part.trim())
+    .find((part) => part.startsWith(`${adminSessionCookie}=`))
+    ?.slice(adminSessionCookie.length + 1);
+  if (!token || token.length > 128) return res.status(401).json({ error: "Admin authentication is required." });
+  try {
+    const { rows } = await pool.query(
+      "SELECT token_hash FROM admin_sessions WHERE token_hash = $1 AND expires_at > NOW()",
+      [hashToken(token)],
+    );
+    if (!rows[0]) return res.status(401).json({ error: "Admin session expired. Please sign in again." });
+    req.adminSessionHash = rows[0].token_hash;
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
+
+function sendAdminCookie(res, token) {
+  const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
+  res.set(
+    "Set-Cookie",
+    `${adminSessionCookie}=${token}; HttpOnly; SameSite=Strict; Path=/api/admin; Max-Age=3600${secure}`,
+  );
+}
+
+function clearAdminCookie(res) {
+  const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
+  res.set(
+    "Set-Cookie",
+    `${adminSessionCookie}=; HttpOnly; SameSite=Strict; Path=/api/admin; Max-Age=0${secure}`,
+  );
 }
 
 app.get("/api/health", async (_req, res, next) => {
@@ -100,34 +173,133 @@ app.get("/api/health", async (_req, res, next) => {
   }
 });
 
+app.post("/api/admin/login", loginRateLimit, async (req, res, next) => {
+  if (!sameOrigin(req)) return res.status(403).json({ error: "Cross-origin admin requests are not allowed." });
+  const phone = typeof req.body?.phone === "string"
+    ? req.body.phone.replace(/[^\d+]/g, "")
+    : "";
+  const email = typeof req.body?.email === "string"
+    ? req.body.email.trim().toLowerCase()
+    : "";
+  const key = typeof req.body?.key === "string" ? req.body.key : "";
+  const configuredPhone = (process.env.ADMIN_PHONE || "").replace(/[^\d+]/g, "");
+  const configuredEmail = (process.env.ADMIN_EMAIL || "").trim().toLowerCase();
+  const configuredKey = process.env.ADMIN_KEY || "";
+
+  if (!configuredPhone || !configuredEmail || !configuredKey) {
+    return res.status(503).json({ error: "Admin login is not configured on this server." });
+  }
+
+  const valid =
+    equalSecret(phone, configuredPhone) &&
+    equalSecret(email, configuredEmail) &&
+    equalSecret(key, configuredKey);
+  if (!valid) {
+    req.loginAttempt.failures += 1;
+    return res.status(401).json({ error: "The phone, email, or admin key is incorrect." });
+  }
+
+  req.loginAttempt.failures = 0;
+  try {
+    await pool.query("DELETE FROM admin_sessions WHERE expires_at <= NOW()");
+    const token = randomBytes(32).toString("base64url");
+    await pool.query(
+      "INSERT INTO admin_sessions (token_hash, expires_at) VALUES ($1, NOW() + ($2 * INTERVAL '1 millisecond'))",
+      [hashToken(token), adminSessionLifetimeMs],
+    );
+    sendAdminCookie(res, token);
+    res.json({ authenticated: true });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/admin/logout", requireAdmin, async (req, res, next) => {
+  try {
+    await pool.query("DELETE FROM admin_sessions WHERE token_hash = $1", [req.adminSessionHash]);
+    clearAdminCookie(res);
+    res.json({ authenticated: false });
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.post("/api/users", async (req, res, next) => {
   try {
     const nickname = validNickname(req.body?.nickname);
+    const username = normalizeUsername(req.body?.username);
+    const termsAccepted = req.body?.termsAccepted === true;
+    const privacyAccepted = req.body?.privacyAccepted === true;
+    const guidelinesAccepted = req.body?.guidelinesAccepted === true;
     if (!nickname) {
       return res.status(400).json({ error: "Choose a nickname between 2 and 32 characters." });
+    }
+    if (!username) {
+      return res.status(400).json({
+        error: "Username must start with at least 4 letters, contain at least one number, and be 5–32 characters.",
+      });
+    }
+    if (!termsAccepted || !privacyAccepted || !guidelinesAccepted) {
+      return res.status(400).json({ error: "Accept the Terms, Privacy Policy, and Community Guidelines first." });
     }
 
     const id = randomUUID();
     const token = randomBytes(32).toString("base64url");
-    await pool.query(
-      "INSERT INTO users (id, nickname, token_hash) VALUES ($1, $2, $3)",
-      [id, nickname, hashToken(token)],
-    );
-    res.status(201).json({ id, nickname, token });
+    try {
+      await pool.query(
+        `INSERT INTO users
+         (id, username, nickname, token_hash, terms_accepted_at, privacy_accepted_at, guidelines_accepted_at)
+         VALUES ($1, $2, $3, $4, NOW(), NOW(), NOW())`,
+        [id, username, nickname, hashToken(token)],
+      );
+    } catch (error) {
+      if (error.code === "23505") {
+        return res.status(409).json({ error: "That username is already taken." });
+      }
+      throw error;
+    }
+    res.status(201).json({ id, username, nickname, token });
   } catch (error) {
     next(error);
   }
 });
 
 app.get("/api/me", requireUser, (req, res) => {
-  res.json({ id: req.user.id, nickname: req.user.nickname });
+  res.json({ id: req.user.id, username: req.user.username, nickname: req.user.nickname });
+});
+
+app.get("/api/users/check-username/:username", async (req, res) => {
+  const username = normalizeUsername(req.params.username);
+  if (!username) {
+    return res.status(400).json({
+      available: false,
+      error: "Start with at least 4 letters, add at least one number, and use 5–32 characters.",
+    });
+  }
+  const { rows } = await pool.query(
+    "SELECT 1 FROM users WHERE LOWER(username) = $1 LIMIT 1",
+    [username],
+  );
+  res.json({ available: rows.length === 0, username });
+});
+
+app.get("/api/users/search/:username", requireUser, async (req, res) => {
+  const username = normalizeUsername(req.params.username);
+  if (!username) return res.status(400).json({ error: "Enter a valid Noor Chat username." });
+  const { rows } = await pool.query(
+    "SELECT id, username, nickname FROM users WHERE LOWER(username) = $1 AND banned = FALSE",
+    [username],
+  );
+  if (!rows[0]) return res.status(404).json({ error: "No active Noor Chat account was found." });
+  if (rows[0].id === req.user.id) return res.status(409).json({ error: "That is your own account." });
+  res.json(rows[0]);
 });
 
 app.get("/api/users/:id", requireUser, async (req, res, next) => {
   if (!validUserId(req.params.id)) return res.status(400).json({ error: "Enter a valid Noor Chat link or ID." });
   try {
     const { rows } = await pool.query(
-      "SELECT id, nickname FROM users WHERE id = $1 AND banned = FALSE",
+      "SELECT id, username, nickname FROM users WHERE id = $1 AND banned = FALSE",
       [req.params.id],
     );
     if (!rows[0]) return res.status(404).json({ error: "No active Noor Chat user was found." });
@@ -173,7 +345,8 @@ app.get("/api/conversations/:peerId/messages", requireUser, async (req, res, nex
   if (!validUserId(req.params.peerId)) return res.status(400).json({ error: "Invalid chat link." });
   try {
     const { rows } = await pool.query(
-      `SELECT id, sender_id, recipient_id, body, created_at
+      `SELECT id, sender_id, recipient_id, body, kind, media_type,
+              encode(media_data, 'base64') AS media_base64, created_at
        FROM messages
        WHERE (sender_id = $1 AND recipient_id = $2)
           OR (sender_id = $2 AND recipient_id = $1)
@@ -181,7 +354,85 @@ app.get("/api/conversations/:peerId/messages", requireUser, async (req, res, nex
        LIMIT 100`,
       [req.user.id, req.params.peerId],
     );
-    res.json(rows.reverse());
+    res.json(rows.reverse().map((message) => ({
+      ...message,
+      media_url: message.media_base64
+        ? `data:${message.media_type};base64,${message.media_base64}`
+        : null,
+      media_base64: undefined,
+    })));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/conversations/:peerId/media", requireUser, async (req, res, next) => {
+  const recipientId = req.params.peerId;
+  const kind = req.body?.kind;
+  const mediaType = req.body?.mediaType;
+  const base64 = req.body?.base64;
+  if (!validUserId(recipientId) || recipientId === req.user.id) {
+    return res.status(400).json({ error: "Invalid recipient." });
+  }
+  if (!["image", "voice"].includes(kind) || typeof base64 !== "string" || base64.length > 2700000) {
+    return res.status(400).json({ error: "The attachment is too large or unsupported." });
+  }
+  if (!mediaTypes[kind].has(mediaType)) {
+    return res.status(400).json({ error: "This media type is not supported." });
+  }
+  let media;
+  try {
+    media = Buffer.from(base64, "base64");
+  } catch {
+    return res.status(400).json({ error: "The attachment is invalid." });
+  }
+  if (media.length === 0 || media.length > 2 * 1024 * 1024) {
+    return res.status(400).json({ error: "Attachments must be 2 MB or smaller." });
+  }
+  try {
+    const { rows: recipients } = await pool.query(
+      "SELECT id FROM users WHERE id = $1 AND banned = FALSE",
+      [recipientId],
+    );
+    if (!recipients[0]) return res.status(404).json({ error: "That user is unavailable." });
+    const { rows } = await pool.query(
+      `INSERT INTO messages
+       (id, sender_id, recipient_id, kind, media_type, media_data)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING id, sender_id, recipient_id, kind, media_type, created_at`,
+      [randomUUID(), req.user.id, recipientId, kind, mediaType, media],
+    );
+    const saved = rows[0];
+    saved.media_url = `data:${mediaType};base64,${base64}`;
+    io.to(`user:${recipientId}`).emit("message:new", saved);
+    io.to(`user:${req.user.id}`).emit("message:new", saved);
+    res.status(201).json(saved);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/reports", requireUser, async (req, res, next) => {
+  const reportedUserId = req.body?.reportedUserId;
+  const body = validReport(req.body?.body);
+  if (!validUserId(reportedUserId) || reportedUserId === req.user.id) {
+    return res.status(400).json({ error: "Choose a valid account to report." });
+  }
+  if (!body) return res.status(400).json({ error: "Describe the report in 10–2,000 characters." });
+  try {
+    const { rows } = await pool.query(
+      "SELECT id FROM users WHERE id = $1",
+      [reportedUserId],
+    );
+    if (!rows[0]) return res.status(404).json({ error: "The reported account was not found." });
+    const result = await pool.query(
+      `INSERT INTO reports (id, reporter_id, reported_user_id, body)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id, status, created_at`,
+      [randomUUID(), req.user.id, reportedUserId, body],
+    );
+    io.emit("report:new", { id: result.rows[0].id });
+    res.status(201).json(result.rows[0]);
   } catch (error) {
     next(error);
   }
@@ -227,9 +478,9 @@ io.on("connection", (socket) => {
         body,
       };
       const result = await pool.query(
-        `INSERT INTO messages (id, sender_id, recipient_id, body)
-         VALUES ($1, $2, $3, $4)
-         RETURNING id, sender_id, recipient_id, body, created_at`,
+        `INSERT INTO messages (id, sender_id, recipient_id, body, kind)
+         VALUES ($1, $2, $3, $4, 'text')
+         RETURNING id, sender_id, recipient_id, body, kind, created_at`,
         [message.id, message.sender_id, message.recipient_id, message.body],
       );
       const saved = result.rows[0];
@@ -246,7 +497,7 @@ io.on("connection", (socket) => {
 app.get("/api/admin/users", requireAdmin, async (_req, res, next) => {
   try {
     const { rows } = await pool.query(
-      `SELECT id, nickname, banned, created_at, last_seen_at
+      `SELECT id, username, nickname, banned, created_at, last_seen_at
        FROM users
        ORDER BY last_seen_at DESC NULLS LAST, created_at DESC
        LIMIT 500`,
@@ -268,7 +519,8 @@ app.get("/api/admin/users/:id/messages", requireAdmin, async (req, res, next) =>
     const { rows } = await pool.query(
       `SELECT m.id, m.sender_id, sender.nickname AS sender_nickname,
               m.recipient_id, recipient.nickname AS recipient_nickname,
-              m.body, m.created_at
+              m.body, m.kind, m.media_type,
+              encode(m.media_data, 'base64') AS media_base64, m.created_at
        FROM messages m
        JOIN users sender ON sender.id = m.sender_id
        JOIN users recipient ON recipient.id = m.recipient_id
@@ -277,7 +529,13 @@ app.get("/api/admin/users/:id/messages", requireAdmin, async (req, res, next) =>
        LIMIT 200`,
       [req.params.id],
     );
-    res.json(rows.reverse());
+    res.json(rows.reverse().map((message) => ({
+      ...message,
+      media_url: message.media_base64
+        ? `data:${message.media_type};base64,${message.media_base64}`
+        : null,
+      media_base64: undefined,
+    })));
   } catch (error) {
     next(error);
   }
@@ -303,6 +561,59 @@ app.post("/api/admin/users/:id/notifications", requireAdmin, async (req, res, ne
     );
     io.to(`user:${req.params.id}`).emit("notification:new", rows[0]);
     res.status(201).json(rows[0]);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/admin/reports", requireAdmin, async (_req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT r.id, r.reporter_id, reporter.username AS reporter_username,
+              reporter.nickname AS reporter_nickname,
+              r.reported_user_id, reported.username AS reported_username,
+              reported.nickname AS reported_nickname, r.body, r.status,
+              r.admin_reply, r.created_at, r.replied_at
+       FROM reports r
+       JOIN users reporter ON reporter.id = r.reporter_id
+       JOIN users reported ON reported.id = r.reported_user_id
+       ORDER BY r.created_at DESC
+       LIMIT 300`,
+    );
+    res.json(rows);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.patch("/api/admin/reports/:id", requireAdmin, async (req, res, next) => {
+  if (!validUserId(req.params.id)) return res.status(400).json({ error: "Invalid report ID." });
+  const reply = typeof req.body?.reply === "string" ? req.body.reply.trim() : "";
+  const status = ["open", "replied", "closed"].includes(req.body?.status)
+    ? req.body.status
+    : null;
+  if (reply.length > 2000 || (reply && reply.length < 2)) {
+    return res.status(400).json({ error: "Reply must be between 2 and 2,000 characters." });
+  }
+  if (!status) return res.status(400).json({ error: "Choose a valid report status." });
+  try {
+    const { rows } = await pool.query(
+      `UPDATE reports
+       SET admin_reply = NULLIF($2, ''), status = $3,
+           replied_at = CASE WHEN NULLIF($2, '') IS NULL THEN replied_at ELSE NOW() END
+       WHERE id = $1
+       RETURNING id, reporter_id, reported_user_id, status, admin_reply, replied_at`,
+      [req.params.id, reply, status],
+    );
+    if (!rows[0]) return res.status(404).json({ error: "Report not found." });
+    if (reply) {
+      io.to(`user:${rows[0].reporter_id}`).emit("report:reply", {
+        id: rows[0].id,
+        reply,
+        status,
+      });
+    }
+    res.json(rows[0]);
   } catch (error) {
     next(error);
   }
@@ -348,6 +659,9 @@ app.patch("/api/admin/users/:id/ban", requireAdmin, async (req, res, next) => {
 
 app.get("/u/:id", (_req, res) => res.sendFile(path.join(publicDir, "index.html")));
 app.get("/adminxtream", (_req, res) => res.sendFile(path.join(publicDir, "admin.html")));
+app.get(["/terms", "/privacy", "/guidelines", "/support"], (_req, res) => {
+  res.sendFile(path.join(publicDir, "policies.html"));
+});
 app.use(express.static(publicDir, { index: "index.html", maxAge: "1h" }));
 app.use((error, _req, res, _next) => {
   console.error("Request failed:", error);

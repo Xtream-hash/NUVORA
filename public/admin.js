@@ -1,14 +1,12 @@
-const adminTokenKey = "noor-chat-admin-token";
-let adminToken = sessionStorage.getItem(adminTokenKey) || "";
 const loginSection = document.querySelector("#admin-login");
 const dashboard = document.querySelector("#admin-dashboard");
 
 function adminApi(path, options = {}) {
   return fetch(path, {
+    credentials: "same-origin",
     ...options,
     headers: {
       ...(options.body ? { "Content-Type": "application/json" } : {}),
-      "X-Admin-Token": adminToken,
       ...options.headers,
     },
   }).then(async (response) => {
@@ -28,6 +26,7 @@ function showDashboard() {
   loginSection.classList.add("hidden");
   dashboard.classList.remove("hidden");
   loadUsers();
+  loadReports();
 }
 
 async function loadUsers() {
@@ -51,7 +50,7 @@ async function loadUsers() {
       const name = document.createElement("strong");
       name.textContent = user.nickname;
       const id = document.createElement("span");
-      id.textContent = user.online ? "Online now" : user.id;
+      id.textContent = user.online ? "Online now" : `@${user.username} · ${user.id}`;
       if (user.online) id.className = "admin-online";
       info.append(name, id);
       identity.append(avatar, info);
@@ -76,14 +75,12 @@ async function loadUsers() {
       container.append(empty);
     }
   } catch (error) {
-    adminToken = "";
-    sessionStorage.removeItem(adminTokenKey);
     showLogin(error.message);
   }
 }
 
 async function loadMessages(user) {
-  document.querySelector("#admin-message-title").textContent = `${user.nickname}'s conversations`;
+  document.querySelector("#admin-message-title").textContent = `@${user.username}'s conversations`;
   document.querySelector("#admin-message-subtitle").textContent = user.id;
   const container = document.querySelector("#admin-messages");
   container.replaceChildren();
@@ -101,15 +98,32 @@ async function loadMessages(user) {
         dateStyle: "medium",
         timeStyle: "short",
       }).format(new Date(message.created_at));
-      const body = document.createElement("p");
-      body.textContent = message.body;
+      heading.append(sender, time);
+      item.append(heading);
+
+      if (message.kind === "image" && message.media_url) {
+        const image = document.createElement("img");
+        image.className = "message-media";
+        image.src = message.media_url;
+        image.alt = "Shared conversation image";
+        item.append(image);
+      } else if (message.kind === "voice" && message.media_url) {
+        const audio = document.createElement("audio");
+        audio.controls = true;
+        audio.src = message.media_url;
+        item.append(audio);
+      } else {
+        const body = document.createElement("p");
+        body.textContent = message.body;
+        item.append(body);
+      }
+
       const remove = document.createElement("button");
       remove.className = "delete-message-button";
       remove.type = "button";
       remove.textContent = "Delete message";
       remove.addEventListener("click", () => deleteMessage(message.id, user));
-      heading.append(sender, time);
-      item.append(heading, body, remove);
+      item.append(remove);
       container.append(item);
     }
     if (!messages.length) {
@@ -123,8 +137,71 @@ async function loadMessages(user) {
   }
 }
 
+async function loadReports() {
+  const container = document.querySelector("#admin-reports");
+  container.replaceChildren();
+  try {
+    const reports = await adminApi("/api/admin/reports");
+    document.querySelector("#admin-report-count").textContent = reports.length;
+    for (const report of reports) {
+      const item = document.createElement("article");
+      item.className = "admin-report";
+      const meta = document.createElement("div");
+      meta.className = "admin-report-meta";
+      const title = document.createElement("strong");
+      title.textContent = `@${report.reporter_username} reported @${report.reported_username}`;
+      const status = document.createElement("span");
+      status.className = `report-status report-${report.status}`;
+      status.textContent = report.status;
+      meta.append(title, status);
+      const body = document.createElement("p");
+      body.textContent = report.body;
+      const reply = document.createElement("textarea");
+      reply.rows = 2;
+      reply.maxLength = 2000;
+      reply.placeholder = "Reply to the reporter...";
+      reply.value = report.admin_reply || "";
+      const actionRow = document.createElement("div");
+      actionRow.className = "report-actions";
+      const replyButton = document.createElement("button");
+      replyButton.type = "button";
+      replyButton.className = "notify-button";
+      replyButton.textContent = "Send reply";
+      replyButton.addEventListener("click", () => updateReport(report.id, reply.value, "replied"));
+      const closeButton = document.createElement("button");
+      closeButton.type = "button";
+      closeButton.className = "ban-button";
+      closeButton.textContent = "Close";
+      closeButton.addEventListener("click", () => updateReport(report.id, reply.value, "closed"));
+      actionRow.append(replyButton, closeButton);
+      item.append(meta, body, reply, actionRow);
+      container.append(item);
+    }
+    if (!reports.length) {
+      const empty = document.createElement("div");
+      empty.className = "admin-empty";
+      empty.textContent = "No user reports.";
+      container.append(empty);
+    }
+  } catch (error) {
+    document.querySelector("#admin-error").textContent = error.message;
+  }
+}
+
+async function updateReport(reportId, reply, status) {
+  try {
+    await adminApi(`/api/admin/reports/${encodeURIComponent(reportId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ reply, status }),
+    });
+    await loadReports();
+  } catch (error) {
+    document.querySelector("#admin-error").textContent = error.message;
+  }
+}
+
 async function sendNotification(user) {
-  const body = window.prompt(`Send a notice to ${user.nickname}:`);
+  const body = window.prompt(`Send a notice to @${user.username}:`);
   if (body === null) return;
   try {
     await adminApi(`/api/admin/users/${encodeURIComponent(user.id)}/notifications`, {
@@ -148,8 +225,7 @@ async function deleteMessage(messageId, user) {
 }
 
 async function setBanned(user, banned) {
-  const action = banned ? "ban" : "unban";
-  if (!window.confirm(`${action === "ban" ? "Ban" : "Unban"} ${user.nickname}?`)) return;
+  if (!window.confirm(`${banned ? "Ban" : "Unban"} @${user.username}?`)) return;
   try {
     await adminApi(`/api/admin/users/${encodeURIComponent(user.id)}/ban`, {
       method: "PATCH",
@@ -163,16 +239,34 @@ async function setBanned(user, banned) {
 
 document.querySelector("#admin-login-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  adminToken = document.querySelector("#admin-token").value;
-  sessionStorage.setItem(adminTokenKey, adminToken);
-  showDashboard();
+  const button = event.currentTarget.querySelector("button");
+  button.disabled = true;
+  document.querySelector("#admin-login-error").textContent = "";
+  try {
+    await adminApi("/api/admin/login", {
+      method: "POST",
+      body: JSON.stringify({
+        phone: document.querySelector("#admin-phone").value,
+        email: document.querySelector("#admin-email").value,
+        key: document.querySelector("#admin-key").value,
+      }),
+    });
+    showDashboard();
+  } catch (error) {
+    showLogin(error.message);
+  } finally {
+    button.disabled = false;
+  }
 });
 
-document.querySelector("#admin-logout").addEventListener("click", () => {
-  adminToken = "";
-  sessionStorage.removeItem(adminTokenKey);
-  document.querySelector("#admin-token").value = "";
+document.querySelector("#admin-logout").addEventListener("click", async () => {
+  try {
+    await adminApi("/api/admin/logout", { method: "POST" });
+  } catch {
+  }
   showLogin();
 });
 
-if (adminToken) showDashboard();
+adminApi("/api/admin/users")
+  .then(() => showDashboard())
+  .catch(() => showLogin());

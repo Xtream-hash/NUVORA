@@ -1,5 +1,5 @@
 const CACHE_NAME = "noor-chat-shell-v1";
-const APP_SHELL = ["/", "/adminxtream", "/styles.css", "/app.js", "/admin.js", "/manifest.webmanifest", "/icon.svg"];
+const APP_SHELL = ["/", "/adminxtream", "/terms", "/privacy", "/guidelines", "/support", "/styles.css", "/app.js", "/admin.js", "/policies.html", "/manifest.webmanifest", "/app-icon.png"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)));

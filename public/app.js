@@ -6,6 +6,9 @@ let account = readAccount();
 let socket;
 let activePeer = null;
 let toastTimer;
+let mediaRecorder = null;
+let voiceChunks = [];
+let usernameCheckTimer;
 
 function readAccount() {
   try {
@@ -14,14 +17,14 @@ function readAccount() {
   } catch {
     return null;
   }
+}
 
-  async function loadNotifications() {
-    try {
-      const notifications = await api("/api/notifications");
-      if (notifications.length) showToast(`Noor Chat notice: ${notifications[notifications.length - 1].body}`);
-    } catch (error) {
-      showToast(error.message);
-    }
+async function loadNotifications() {
+  try {
+    const notifications = await api("/api/notifications");
+    if (notifications.length) showToast(`Noor Chat notice: ${notifications[notifications.length - 1].body}`);
+  } catch (error) {
+    showToast(error.message);
   }
 }
 
@@ -125,6 +128,9 @@ function connectSocket() {
   socket.on("notification:new", (notification) => {
     showToast(`Noor Chat notice: ${notification.body}`);
   });
+  socket.on("report:reply", (reply) => {
+    showToast(`Admin reply: ${reply.reply}`);
+  });
 }
 
 function showOnboarding(error = "") {
@@ -212,12 +218,26 @@ function appendMessage(message) {
   wrapper.className = `message ${message.sender_id === account.id ? "message-own" : "message-theirs"}`;
   wrapper.dataset.messageId = message.id;
   const text = document.createElement("p");
-  text.textContent = message.body;
+  if (message.kind === "image" && message.media_url) {
+    const image = document.createElement("img");
+    image.className = "message-media";
+    image.src = message.media_url;
+    image.alt = "Shared image";
+    wrapper.append(image);
+  } else if (message.kind === "voice" && message.media_url) {
+    const audio = document.createElement("audio");
+    audio.controls = true;
+    audio.src = message.media_url;
+    wrapper.append(audio);
+  } else {
+    text.textContent = message.body || "";
+    wrapper.append(text);
+  }
   const time = document.createElement("time");
   time.dateTime = message.created_at;
   time.textContent = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
     .format(new Date(message.created_at));
-  wrapper.append(text, time);
+  wrapper.append(time);
   list.append(wrapper);
   list.scrollTop = list.scrollHeight;
 }
@@ -230,7 +250,13 @@ document.querySelector("#create-account-form").addEventListener("submit", async 
   try {
     account = await api("/api/users", {
       method: "POST",
-      body: JSON.stringify({ nickname: document.querySelector("#nickname").value }),
+      body: JSON.stringify({
+        username: document.querySelector("#username").value,
+        nickname: document.querySelector("#nickname").value,
+        termsAccepted: document.querySelector("#terms-accepted").checked,
+        privacyAccepted: document.querySelector("#privacy-accepted").checked,
+        guidelinesAccepted: document.querySelector("#guidelines-accepted").checked,
+      }),
     });
     localStorage.setItem(accountKey, JSON.stringify(account));
     showApp();
@@ -243,12 +269,17 @@ document.querySelector("#create-account-form").addEventListener("submit", async 
 
 document.querySelector("#search-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const id = chatIdFromInput(document.querySelector("#search-input").value);
-  if (!id) return setError("#search-error", "Paste a valid Noor Chat link or ID.");
+  const value = document.querySelector("#search-input").value.trim();
+  const id = chatIdFromInput(value);
   setError("#search-error", "");
-  if (id === account.id) return setError("#search-error", "That is your own chat link.");
   try {
-    const peer = await api(`/api/users/${encodeURIComponent(id)}`);
+    let peer;
+    if (id) {
+      if (id === account.id) return setError("#search-error", "That is your own chat link.");
+      peer = await api(`/api/users/${encodeURIComponent(id)}`);
+    } else {
+      peer = await api(`/api/users/search/${encodeURIComponent(value)}`);
+    }
     document.querySelector("#search-input").value = "";
     await openPeer(peer);
   } catch (error) {
@@ -289,6 +320,119 @@ document.querySelector("#back-to-list").addEventListener("click", () => {
 });
 
 document.querySelector("#search-input").addEventListener("input", () => setError("#search-error", ""));
+
+document.querySelector("#username").addEventListener("input", (event) => {
+  clearTimeout(usernameCheckTimer);
+  const status = document.querySelector("#username-status");
+  const username = event.currentTarget.value.trim();
+  status.className = "field-status";
+  if (!username) {
+    status.textContent = "";
+    return;
+  }
+  status.textContent = "Checking username…";
+  usernameCheckTimer = setTimeout(async () => {
+    try {
+      const result = await fetch(`/api/users/check-username/${encodeURIComponent(username)}`)
+        .then(async (response) => ({ response, data: await response.json().catch(() => ({})) }))
+        .then(({ response, data }) => {
+          if (!response.ok) throw new Error(data.error || "This username is not valid.");
+          return data;
+        });
+      status.textContent = result.available ? "✓ Username is available" : "Username is already taken";
+      status.className = `field-status ${result.available ? "available" : "taken"}`;
+    } catch (error) {
+      status.textContent = error.message;
+      status.className = "field-status invalid";
+    }
+  }, 350);
+});
+
+document.querySelector("#image-button").addEventListener("click", () => {
+  document.querySelector("#image-input").click();
+});
+
+document.querySelector("#image-input").addEventListener("change", async (event) => {
+  const file = event.currentTarget.files?.[0];
+  event.currentTarget.value = "";
+  if (!file || !activePeer) return;
+  if (file.size > 2 * 1024 * 1024) return showToast("Images must be 2 MB or smaller.");
+  const reader = new FileReader();
+  reader.onload = async () => {
+    const base64 = String(reader.result).split(",")[1];
+    try {
+      await api(`/api/conversations/${encodeURIComponent(activePeer.id)}/media`, {
+        method: "POST",
+        body: JSON.stringify({ kind: "image", mediaType: file.type, base64 }),
+      });
+    } catch (error) {
+      showToast(error.message);
+    }
+  };
+  reader.readAsDataURL(file);
+});
+
+document.querySelector("#voice-button").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  if (mediaRecorder?.state === "recording") {
+    mediaRecorder.stop();
+    button.classList.remove("recording");
+    button.textContent = "●";
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+    return showToast("Voice recording is not supported by this browser.");
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    mediaRecorder = new MediaRecorder(stream);
+    voiceChunks = [];
+    mediaRecorder.addEventListener("dataavailable", (chunkEvent) => {
+      if (chunkEvent.data.size) voiceChunks.push(chunkEvent.data);
+    });
+    mediaRecorder.addEventListener("stop", async () => {
+      stream.getTracks().forEach((track) => track.stop());
+      if (!activePeer) return;
+      const blob = new Blob(voiceChunks, { type: mediaRecorder.mimeType || "audio/webm" });
+      if (blob.size > 2 * 1024 * 1024) return showToast("Voice messages must be 2 MB or smaller.");
+      const reader = new FileReader();
+      reader.onload = async () => {
+        const base64 = String(reader.result).split(",")[1];
+        try {
+          await api(`/api/conversations/${encodeURIComponent(activePeer.id)}/media`, {
+            method: "POST",
+            body: JSON.stringify({ kind: "voice", mediaType: blob.type, base64 }),
+          });
+        } catch (error) {
+          showToast(error.message);
+        }
+      };
+      reader.readAsDataURL(blob);
+    });
+    mediaRecorder.start();
+    button.classList.add("recording");
+    button.textContent = "■";
+  } catch {
+    showToast("Microphone permission was not granted.");
+  }
+});
+
+document.querySelector("#report-peer").addEventListener("click", async () => {
+  if (!activePeer) return;
+  const body = window.prompt(
+    `Describe why you are reporting ${activePeer.nickname}. Include only relevant details.`,
+  );
+  if (body === null) return;
+  try {
+    await api("/api/reports", {
+      method: "POST",
+      body: JSON.stringify({ reportedUserId: activePeer.id, body }),
+    });
+    showToast("Report submitted to Noor Chat administrators.");
+  } catch (error) {
+    showToast(error.message);
+  }
+});
 
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch((error) => {

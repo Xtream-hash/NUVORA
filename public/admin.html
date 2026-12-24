@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#111827">
-    <link rel="icon" href="/icon.svg" type="image/svg+xml">
+    <link rel="icon" href="/app-icon.png" type="image/png">
     <link rel="stylesheet" href="/styles.css">
     <title>Noor Chat · Admin</title>
   </head>
@@ -19,10 +19,14 @@
           <div class="admin-lock">⌑</div>
           <p class="eyebrow">RESTRICTED AREA</p>
           <h1>Admin access</h1>
-          <p class="subtle">Enter the admin token configured for this server.</p>
+          <p class="subtle">All three factors must match server configuration.</p>
           <form id="admin-login-form" class="stack">
-            <label for="admin-token">Admin token</label>
-            <input id="admin-token" type="password" autocomplete="current-password" required>
+            <label for="admin-phone">Authorized phone number</label>
+            <input id="admin-phone" type="tel" autocomplete="tel" required>
+            <label for="admin-email">Authorized email</label>
+            <input id="admin-email" type="email" autocomplete="email" required>
+            <label for="admin-key">Admin key</label>
+            <input id="admin-key" type="password" autocomplete="current-password" required>
             <button class="button primary" type="submit">Unlock dashboard <span aria-hidden="true">→</span></button>
             <p id="admin-login-error" class="error-message" role="alert"></p>
           </form>
@@ -33,7 +37,7 @@
           <div><p class="eyebrow">NOOR CHAT CONTROL ROOM</p><h1>Community overview</h1></div>
           <button id="admin-logout" class="button quiet" type="button">Lock dashboard</button>
         </div>
-        <div class="admin-disclosure"><strong>Message access:</strong> this app does not use end-to-end encryption. Admins with this token can read stored messages. Treat the token as a password and do not share it.</div>
+        <div class="admin-disclosure"><strong>Message access:</strong> this app does not use end-to-end encryption. Authenticated admins can read stored messages. Keep the phone, email, and admin key private.</div>
         <div class="admin-columns">
           <section class="admin-panel">
             <div class="admin-panel-heading"><div><h2>People</h2><p>Recently active Noor Chat accounts</p></div><span id="admin-user-count" class="count-pill">0</span></div>
@@ -44,6 +48,13 @@
             <div id="admin-messages" class="admin-messages"><div class="admin-empty">Select an account to view conversations.</div></div>
           </section>
         </div>
+        <section class="admin-panel admin-reports-panel">
+          <div class="admin-panel-heading">
+            <div><h2>User reports</h2><p>Review reports and reply directly to the reporter</p></div>
+            <span id="admin-report-count" class="count-pill">0</span>
+          </div>
+          <div id="admin-reports" class="admin-reports"></div>
+        </section>
         <p id="admin-error" class="error-message" role="alert"></p>
       </section>
     </main>

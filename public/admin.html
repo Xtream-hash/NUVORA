@@ -3,15 +3,19 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#111827">
-    <link rel="icon" href="/app-icon.png" type="image/png">
+    <meta name="theme-color" content="#090d2a">
+    <meta name="application-name" content="Noor Chat">
+    <meta property="og:title" content="Noor Chat Admin">
+    <meta property="og:image" content="https://noor-chat-80n1.onrender.com/app-icon-512.png">
+    <link rel="icon" href="/favicon.png" type="image/png">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png">
     <link rel="stylesheet" href="/styles.css">
     <title>Noor Chat · Admin</title>
   </head>
   <body class="admin-body">
     <main class="admin-shell">
       <header class="admin-topbar">
-        <a class="brand" href="/"><span class="brand-mark">n</span><span>Noor<span class="brand-light">Chat</span></span></a>
+        <a class="brand" href="/"><img class="brand-mark" src="/app-icon-192.png" alt=""><span>Noor<span class="brand-light"> Chat</span></span></a>
         <span class="admin-badge">ADMIN</span>
       </header>
       <section id="admin-login" class="admin-login">
@@ -54,6 +58,13 @@
             <span id="admin-report-count" class="count-pill">0</span>
           </div>
           <div id="admin-reports" class="admin-reports"></div>
+        </section>
+        <section class="admin-panel admin-reports-panel">
+          <div class="admin-panel-heading">
+            <div><h2>Password recovery requests</h2><p>Verify identity outside Noor Chat before approving</p></div>
+            <span id="reset-request-count" class="count-pill">0</span>
+          </div>
+          <div id="reset-requests" class="admin-reports"></div>
         </section>
         <p id="admin-error" class="error-message" role="alert"></p>
       </section>

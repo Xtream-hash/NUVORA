@@ -15,7 +15,8 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS username VARCHAR(32);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS privacy_accepted_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS guidelines_accepted_at TIMESTAMPTZ;
-UPDATE users SET username = 'm' || LEFT(REPLACE(id::text, '-', ''), 31)
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+UPDATE users SET username = 'member' || LEFT(REPLACE(id::text, '-', ''), 25) || '7'
   WHERE username IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS users_username_unique_idx ON users (LOWER(username));
 
@@ -48,6 +49,19 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
   expires_at TIMESTAMPTZ NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS password_reset_requests (
+  id UUID PRIMARY KEY,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  recovery_email VARCHAR(254) NOT NULL,
+  details VARCHAR(1000),
+  status VARCHAR(12) NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'approved', 'denied', 'used')),
+  reset_token_hash CHAR(64),
+  token_expires_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  reviewed_at TIMESTAMPTZ
+);
+
 CREATE TABLE IF NOT EXISTS reports (
   id UUID PRIMARY KEY,
   reporter_id UUID NOT NULL REFERENCES users(id),
@@ -67,3 +81,5 @@ CREATE INDEX IF NOT EXISTS users_last_seen_idx ON users (last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS notifications_user_unread_idx ON notifications (user_id, created_at DESC)
   WHERE read_at IS NULL;
 CREATE INDEX IF NOT EXISTS reports_status_created_idx ON reports (status, created_at DESC);
+CREATE INDEX IF NOT EXISTS password_reset_requests_status_created_idx
+  ON password_reset_requests (status, created_at DESC);

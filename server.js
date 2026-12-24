@@ -6,9 +6,12 @@ import path from "node:path";
 import express from "express";
 import pg from "pg";
 import { Server as SocketServer } from "socket.io";
+import { hashPassword, verifyPassword } from "./server/passwords.js";
 import {
+  normalizeEmail,
   normalizeUsername,
   validMessage,
+  validPassword,
   validReport,
   validUserId,
 } from "./server/validation.js";
@@ -35,6 +38,9 @@ const io = new SocketServer(server, { serveClient: true });
 const publicDir = path.join(__dirname, "public");
 const hashToken = (token) => createHash("sha256").update(token).digest("hex");
 const adminLoginAttempts = new Map();
+const accountLoginAttempts = new Map();
+const resetRequestAttempts = new Map();
+const usernameCheckAttempts = new Map();
 const userActionAttempts = new Map();
 const adminSessionCookie = "noor_admin_session";
 const adminSessionLifetimeMs = 60 * 60 * 1000;
@@ -56,7 +62,7 @@ app.use((req, res, next) => {
     "X-Frame-Options": "DENY",
     "Permissions-Policy": "camera=(), geolocation=(), payment=()",
     "Content-Security-Policy":
-    "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; media-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
+    "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; media-src 'self' data: blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
   });
   next();
 });
@@ -99,6 +105,23 @@ function getClientKey(req) {
   return req.ip || req.socket.remoteAddress || "unknown";
 }
 
+function allowAttempt(store, key, maximum, windowMs) {
+  const now = Date.now();
+  let entry = store.get(key);
+  if (!entry || entry.resetAt <= now) {
+    entry = { count: 0, resetAt: now + windowMs };
+    store.set(key, entry);
+  }
+  if (store.size > 10000) {
+    for (const [entryKey, value] of store) {
+      if (value.resetAt <= now) store.delete(entryKey);
+    }
+  }
+  if (entry.count >= maximum) return false;
+  entry.count += 1;
+  return true;
+}
+
 function loginRateLimit(req, res, next) {
   const now = Date.now();
   const key = getClientKey(req);
@@ -129,11 +152,7 @@ function sameOrigin(req) {
 
 async function requireAdmin(req, res, next) {
   if (!sameOrigin(req)) return res.status(403).json({ error: "Cross-origin admin requests are not allowed." });
-  const token = (req.get("cookie") || "")
-    .split(";")
-    .map((part) => part.trim())
-    .find((part) => part.startsWith(`${adminSessionCookie}=`))
-    ?.slice(adminSessionCookie.length + 1);
+  const token = getAdminSessionToken(req);
   if (!token || token.length > 128) return res.status(401).json({ error: "Admin authentication is required." });
   try {
     const { rows } = await pool.query(
@@ -164,10 +183,33 @@ function clearAdminCookie(res) {
   );
 }
 
+function getAdminSessionToken(req) {
+  return (req.get("cookie") || "")
+    .split(";")
+    .map((part) => part.trim())
+    .find((part) => part.startsWith(`${adminSessionCookie}=`))
+    ?.slice(adminSessionCookie.length + 1);
+}
+
 app.get("/api/health", async (_req, res, next) => {
   try {
     await pool.query("SELECT 1");
     res.json({ status: "ok" });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/admin/session", async (req, res, next) => {
+  if (!sameOrigin(req)) return res.status(403).json({ authenticated: false });
+  const token = getAdminSessionToken(req);
+  if (!token || token.length > 128) return res.json({ authenticated: false });
+  try {
+    const { rows } = await pool.query(
+      "SELECT 1 FROM admin_sessions WHERE token_hash = $1 AND expires_at > NOW()",
+      [hashToken(token)],
+    );
+    res.json({ authenticated: rows.length > 0 });
   } catch (error) {
     next(error);
   }
@@ -224,10 +266,125 @@ app.post("/api/admin/logout", requireAdmin, async (req, res, next) => {
   }
 });
 
+app.post("/api/login", async (req, res, next) => {
+  const username = normalizeUsername(req.body?.username);
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  const key = `${getClientKey(req)}:${username || "invalid"}`;
+  if (!allowAttempt(accountLoginAttempts, key, 8, 15 * 60 * 1000)) {
+    return res.status(429).json({ error: "Too many sign-in attempts. Please wait 15 minutes." });
+  }
+  if (!username || password.length > 128) {
+    await verifyPassword(password.slice(0, 128), null);
+    return res.status(401).json({ error: "Username or password is incorrect." });
+  }
+  try {
+    const { rows } = await pool.query(
+      "SELECT id, username, nickname, banned, password_hash FROM users WHERE LOWER(username) = $1",
+      [username],
+    );
+    const user = rows[0];
+    const passwordMatches = await verifyPassword(password, user?.password_hash);
+    if (!user || !passwordMatches || user.banned) {
+      return res.status(401).json({ error: "Username or password is incorrect. If this account has no password yet, request account recovery." });
+    }
+    const token = randomBytes(32).toString("base64url");
+    await pool.query(
+      "UPDATE users SET token_hash = $2, last_seen_at = NOW() WHERE id = $1",
+      [user.id, hashToken(token)],
+    );
+    accountLoginAttempts.delete(key);
+    res.json({ id: user.id, username: user.username, nickname: user.nickname, token });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/password-reset-requests", async (req, res, next) => {
+  const username = normalizeUsername(req.body?.username);
+  const recoveryEmail = normalizeEmail(req.body?.recoveryEmail);
+  const details = typeof req.body?.details === "string" ? req.body.details.trim().slice(0, 1000) : "";
+  if (!allowAttempt(resetRequestAttempts, getClientKey(req), 3, 60 * 60 * 1000)) {
+    return res.status(429).json({ error: "Too many recovery requests. Try again later." });
+  }
+  if (!username || !recoveryEmail) {
+    return res.status(400).json({ error: "Enter a valid username and recovery email address." });
+  }
+  try {
+    const { rows } = await pool.query(
+      "SELECT id FROM users WHERE LOWER(username) = $1 AND banned = FALSE",
+      [username],
+    );
+    if (rows[0]) {
+      await pool.query(
+        `INSERT INTO password_reset_requests (id, user_id, recovery_email, details)
+         VALUES ($1, $2, $3, $4)`,
+        [randomUUID(), rows[0].id, recoveryEmail, details || null],
+      );
+    }
+    res.status(202).json({
+      message: "If the account exists, your recovery request has been sent for administrator review.",
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/password-reset", async (req, res, next) => {
+  if (!allowAttempt(resetRequestAttempts, `reset:${getClientKey(req)}`, 8, 60 * 60 * 1000)) {
+    return res.status(429).json({ error: "Too many reset attempts. Try again later." });
+  }
+  const username = normalizeUsername(req.body?.username);
+  const resetToken = typeof req.body?.resetToken === "string" ? req.body.resetToken : "";
+  const password = validPassword(req.body?.password);
+  if (!username || resetToken.length < 32 || resetToken.length > 128 || !password) {
+    return res.status(400).json({ error: "Enter the username, approved reset code, and a valid new password." });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query(
+      `SELECT r.id AS request_id, u.id AS user_id, u.nickname
+       FROM password_reset_requests r
+       JOIN users u ON u.id = r.user_id
+       WHERE LOWER(u.username) = $1 AND r.reset_token_hash = $2
+         AND r.status = 'approved' AND r.token_expires_at > NOW() AND u.banned = FALSE
+       FOR UPDATE OF r, u`,
+      [username, hashToken(resetToken)],
+    );
+    if (!rows[0]) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "That recovery code is invalid or expired. Contact support if you need help." });
+    }
+    const token = randomBytes(32).toString("base64url");
+    const passwordHash = await hashPassword(password);
+    await client.query(
+      "UPDATE users SET password_hash = $2, token_hash = $3 WHERE id = $1",
+      [rows[0].user_id, passwordHash, hashToken(token)],
+    );
+    await client.query(
+      `UPDATE password_reset_requests
+       SET status = 'used', reset_token_hash = NULL, token_expires_at = NULL, reviewed_at = NOW()
+       WHERE id = $1`,
+      [rows[0].request_id],
+    );
+    await client.query("COMMIT");
+    res.json({ id: rows[0].user_id, username, nickname: rows[0].nickname, token });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    next(error);
+  } finally {
+    client.release();
+  }
+});
+
 app.post("/api/users", async (req, res, next) => {
   try {
+    if (!allowAttempt(userActionAttempts, `register:${getClientKey(req)}`, 10, 60 * 60 * 1000)) {
+      return res.status(429).json({ error: "Too many registration attempts. Please try again later." });
+    }
     const nickname = validNickname(req.body?.nickname);
     const username = normalizeUsername(req.body?.username);
+    const password = validPassword(req.body?.password);
     const termsAccepted = req.body?.termsAccepted === true;
     const privacyAccepted = req.body?.privacyAccepted === true;
     const guidelinesAccepted = req.body?.guidelinesAccepted === true;
@@ -239,21 +396,28 @@ app.post("/api/users", async (req, res, next) => {
         error: "Username must start with at least 4 letters, contain at least one number, and be 5–32 characters.",
       });
     }
+    if (!password) {
+      return res.status(400).json({
+        error: "Password must be 12–128 characters and include at least one letter and one number.",
+      });
+    }
     if (!termsAccepted || !privacyAccepted || !guidelinesAccepted) {
       return res.status(400).json({ error: "Accept the Terms, Privacy Policy, and Community Guidelines first." });
     }
 
     const id = randomUUID();
     const token = randomBytes(32).toString("base64url");
+    const passwordHash = await hashPassword(password);
     try {
       await pool.query(
         `INSERT INTO users
-         (id, username, nickname, token_hash, terms_accepted_at, privacy_accepted_at, guidelines_accepted_at)
-         VALUES ($1, $2, $3, $4, NOW(), NOW(), NOW())`,
-        [id, username, nickname, hashToken(token)],
+         (id, username, nickname, token_hash, password_hash,
+          terms_accepted_at, privacy_accepted_at, guidelines_accepted_at)
+         VALUES ($1, $2, $3, $4, $5, NOW(), NOW(), NOW())`,
+        [id, username, nickname, hashToken(token), passwordHash],
       );
     } catch (error) {
-      if (error.code === "23505") {
+      if (error.code === "23505" && error.constraint?.includes("username")) {
         return res.status(409).json({ error: "That username is already taken." });
       }
       throw error;
@@ -269,6 +433,9 @@ app.get("/api/me", requireUser, (req, res) => {
 });
 
 app.get("/api/users/check-username/:username", async (req, res) => {
+  if (!allowAttempt(usernameCheckAttempts, getClientKey(req), 60, 15 * 60 * 1000)) {
+    return res.status(429).json({ error: "Too many username checks. Try again later." });
+  }
   const username = normalizeUsername(req.params.username);
   if (!username) {
     return res.status(400).json({
@@ -586,6 +753,67 @@ app.get("/api/admin/reports", requireAdmin, async (_req, res, next) => {
   }
 });
 
+app.get("/api/admin/password-reset-requests", requireAdmin, async (_req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT r.id, r.recovery_email, r.details, r.status, r.created_at,
+              u.username, u.nickname
+       FROM password_reset_requests r
+       JOIN users u ON u.id = r.user_id
+       WHERE r.status = 'pending'
+          OR (r.status = 'approved' AND r.token_expires_at <= NOW())
+       ORDER BY r.created_at ASC
+       LIMIT 200`,
+    );
+    res.json(rows);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/admin/password-reset-requests/:id/approve", requireAdmin, async (req, res, next) => {
+  if (!validUserId(req.params.id)) return res.status(400).json({ error: "Invalid recovery request." });
+  const resetToken = randomBytes(32).toString("base64url");
+  try {
+    const { rows } = await pool.query(
+      `UPDATE password_reset_requests
+       SET status = 'approved', reset_token_hash = $2,
+           token_expires_at = NOW() + INTERVAL '30 minutes', reviewed_at = NOW()
+       WHERE id = $1 AND (status = 'pending' OR (status = 'approved' AND token_expires_at <= NOW()))
+       RETURNING id`,
+      [req.params.id, hashToken(resetToken)],
+    );
+    if (!rows[0]) return res.status(404).json({ error: "Pending recovery request not found." });
+    res.json({
+      resetToken,
+      expiresInMinutes: 30,
+      instruction: "Verify the requester independently and share this one-time code through a trusted channel.",
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.patch("/api/admin/password-reset-requests/:id", requireAdmin, async (req, res, next) => {
+  if (!validUserId(req.params.id) || req.body?.status !== "denied") {
+    return res.status(400).json({ error: "A valid request and denied status are required." });
+  }
+  try {
+    const { rows } = await pool.query(
+      `UPDATE password_reset_requests
+       SET status = 'denied', reset_token_hash = NULL,
+           token_expires_at = NULL, reviewed_at = NOW()
+       WHERE id = $1 AND status IN ('pending', 'approved')
+       RETURNING id, status`,
+      [req.params.id],
+    );
+    if (!rows[0]) return res.status(404).json({ error: "Recovery request not found." });
+    res.json(rows[0]);
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.patch("/api/admin/reports/:id", requireAdmin, async (req, res, next) => {
   if (!validUserId(req.params.id)) return res.status(400).json({ error: "Invalid report ID." });
   const reply = typeof req.body?.reply === "string" ? req.body.reply.trim() : "";
@@ -662,11 +890,38 @@ app.get("/adminxtream", (_req, res) => res.sendFile(path.join(publicDir, "admin.
 app.get(["/terms", "/privacy", "/guidelines", "/support"], (_req, res) => {
   res.sendFile(path.join(publicDir, "policies.html"));
 });
-app.use(express.static(publicDir, { index: "index.html", maxAge: "1h" }));
+app.use(express.static(publicDir, {
+  index: "index.html",
+  maxAge: "1h",
+  setHeaders(res, filePath) {
+    if (filePath.endsWith(".html")) {
+      res.setHeader("Cache-Control", "no-cache");
+    }
+    if (path.basename(filePath) === "manifest.webmanifest") {
+      res.setHeader("Content-Type", "application/manifest+json; charset=utf-8");
+    }
+    if (path.basename(filePath) === "sw.js") {
+      res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache");
+      res.setHeader("Service-Worker-Allowed", "/");
+    }
+  },
+}));
 app.use((error, _req, res, _next) => {
-  console.error("Request failed:", error);
+  const requestId = randomUUID();
+  console.error("Request failed:", { requestId, code: error.code, message: error.message, stack: error.stack });
   if (res.headersSent) return;
-  res.status(500).json({ error: "The server could not complete that request." });
+  const unavailable = error.code === "ECONNREFUSED" ||
+    error.code === "ETIMEDOUT" ||
+    error.code === "ENOTFOUND" ||
+    error.code === "57P03" ||
+    error.code === "53300";
+  res.status(unavailable ? 503 : 500).json({
+    error: unavailable
+      ? "The database is temporarily unavailable. Please retry in a moment."
+      : "The server could not complete that request. Please contact support if this continues.",
+    reference: requestId,
+  });
 });
 
 async function start() {

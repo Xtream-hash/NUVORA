@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   normalizeUsername,
+  normalizeEmail,
+  validPassword,
   validMessage,
   validNickname,
   validReport,
@@ -39,4 +41,17 @@ test("reports require a useful description and enforce a size limit", () => {
   assert.equal(validReport("  Please review this behavior.  "), "Please review this behavior.");
   assert.equal(validReport("short"), null);
   assert.equal(validReport("x".repeat(2001)), null);
+});
+
+test("passwords require 12–128 characters and letters plus numbers", () => {
+  assert.equal(validPassword("secure-chat-pass7"), "secure-chat-pass7");
+  assert.equal(validPassword("short7"), null);
+  assert.equal(validPassword("letters-only-password"), null);
+  assert.equal(validPassword("123456789012"), null);
+  assert.equal(validPassword("a".repeat(129)), null);
+});
+
+test("recovery email validation normalizes valid email addresses", () => {
+  assert.equal(normalizeEmail("  Noor@Example.com "), "noor@example.com");
+  assert.equal(normalizeEmail("invalid"), null);
 });

@@ -17,6 +17,19 @@ export function normalizeUsername(value) {
   return username;
 }
 
+export function validPassword(value) {
+  if (typeof value !== "string" || value.length < 12 || value.length > 128) return null;
+  if (!/[a-z]/i.test(value) || !/\d/.test(value)) return null;
+  return value;
+}
+
+export function normalizeEmail(value) {
+  if (typeof value !== "string") return null;
+  const email = value.trim().toLowerCase();
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
+  return email;
+}
+
 export function validMessage(value) {
   if (typeof value !== "string") return null;
   const body = value.trim();

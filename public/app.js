@@ -9,6 +9,7 @@ let toastTimer;
 let mediaRecorder = null;
 let voiceChunks = [];
 let usernameCheckTimer;
+let installPrompt = null;
 
 function readAccount() {
   try {
@@ -38,7 +39,12 @@ function api(path, options = {}) {
     },
   }).then(async (response) => {
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "Something went wrong.");
+    if (!response.ok) {
+      const message = data.reference
+        ? `${data.error || "Something went wrong."} Reference: ${data.reference}`
+        : data.error || "Something went wrong.";
+      throw new Error(message);
+    }
     return data;
   });
 }
@@ -91,12 +97,14 @@ function showApp() {
   onboarding.classList.add("hidden");
   appShell.classList.remove("hidden");
   document.querySelector("#my-name").textContent = account.nickname;
+  document.querySelector("#my-username").textContent = `@${account.username}`;
   document.querySelector("#my-id").textContent = `ID · ${account.id.slice(0, 8)}`;
   document.querySelector("#my-avatar").textContent = initials(account.nickname);
   document.title = `Noor Chat · ${account.nickname}`;
   connectSocket();
   loadNotifications();
   loadConversations();
+  updateInstallControls();
   const sharedId = location.pathname.match(/^\/u\/([0-9a-f-]+)\/?$/i)?.[1];
   if (sharedId && isUuid(sharedId) && sharedId !== account.id) {
     openPeerById(sharedId);
@@ -138,6 +146,76 @@ function showOnboarding(error = "") {
   onboarding.classList.remove("hidden");
   setError("#onboarding-error", error);
 }
+
+function showAccountForm(form) {
+  for (const id of ["create-account-form", "login-form", "recovery-form", "reset-form"]) {
+    document.querySelector(`#${id}`).classList.toggle("hidden", id !== form);
+  }
+  document.querySelector("#show-create").classList.toggle("selected", form === "create-account-form");
+  document.querySelector("#show-login").classList.toggle("selected", form === "login-form" || form === "recovery-form");
+}
+
+function storeAccount(nextAccount) {
+  account = nextAccount;
+  localStorage.setItem(accountKey, JSON.stringify(account));
+  showApp();
+}
+
+function isInstalled() {
+  return window.matchMedia("(display-mode: standalone)").matches ||
+    window.matchMedia("(display-mode: fullscreen)").matches ||
+    navigator.standalone === true;
+}
+
+function updateInstallControls() {
+  const inWebView = /\bwv\b/.test(navigator.userAgent);
+  const androidChrome = /Android/i.test(navigator.userAgent) && /Chrome\//i.test(navigator.userAgent);
+  const iosSafari = /iPhone|iPad|iPod/i.test(navigator.userAgent) &&
+    /Safari/i.test(navigator.userAgent) && !/CriOS|FxiOS|EdgiOS/i.test(navigator.userAgent);
+  const available = !isInstalled() && !inWebView && Boolean(installPrompt || androidChrome || iosSafari);
+  document.querySelector("#install-app").classList.toggle("hidden", !available);
+  document.querySelector("#install-app-app").classList.toggle("hidden", !available);
+  const help = document.querySelector("#install-help");
+  help.classList.toggle("hidden", !available || Boolean(installPrompt));
+  help.textContent = androidChrome
+    ? "If the install prompt is unavailable, open Chrome's ⋮ menu and choose Install app or Add to Home screen."
+    : "In Safari, tap Share, then Add to Home Screen.";
+}
+
+async function installApp() {
+  if (isInstalled()) {
+    updateInstallControls();
+    return;
+  }
+  if (!installPrompt) {
+    document.querySelector("#install-help").classList.remove("hidden");
+    showToast(/Android/i.test(navigator.userAgent)
+      ? "Open Chrome's menu and choose Install app."
+      : "Use Safari's Share menu to add Noor Chat to your Home Screen.");
+    return;
+  }
+  try {
+    installPrompt.prompt();
+    await installPrompt.userChoice;
+  } catch (error) {
+    console.error("The browser installation prompt could not be opened:", error);
+    showToast("Use Chrome's menu to install Noor Chat.");
+  } finally {
+    installPrompt = null;
+    updateInstallControls();
+  }
+}
+
+window.addEventListener("beforeinstallprompt", (event) => {
+  event.preventDefault();
+  installPrompt = event;
+  updateInstallControls();
+});
+
+window.addEventListener("appinstalled", () => {
+  installPrompt = null;
+  updateInstallControls();
+});
 
 async function loadConversations() {
   try {
@@ -253,6 +331,7 @@ document.querySelector("#create-account-form").addEventListener("submit", async 
       body: JSON.stringify({
         username: document.querySelector("#username").value,
         nickname: document.querySelector("#nickname").value,
+        password: document.querySelector("#create-password").value,
         termsAccepted: document.querySelector("#terms-accepted").checked,
         privacyAccepted: document.querySelector("#privacy-accepted").checked,
         guidelinesAccepted: document.querySelector("#guidelines-accepted").checked,
@@ -266,6 +345,89 @@ document.querySelector("#create-account-form").addEventListener("submit", async 
     button.disabled = false;
   }
 });
+
+document.querySelector("#login-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector("button[type=submit]");
+  button.disabled = true;
+  setError("#login-error", "");
+  try {
+    const result = await api("/api/login", {
+      method: "POST",
+      body: JSON.stringify({
+        username: document.querySelector("#login-username").value,
+        password: document.querySelector("#login-password").value,
+      }),
+    });
+    storeAccount(result);
+  } catch (error) {
+    setError("#login-error", error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+document.querySelector("#recovery-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector("button[type=submit]");
+  button.disabled = true;
+  setError("#recovery-error", "");
+  try {
+    const response = await api("/api/password-reset-requests", {
+      method: "POST",
+      body: JSON.stringify({
+        username: document.querySelector("#recovery-username").value,
+        recoveryEmail: document.querySelector("#recovery-email").value,
+        details: document.querySelector("#recovery-details").value,
+      }),
+    });
+    setError("#recovery-error", response.message);
+  } catch (error) {
+    setError("#recovery-error", error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+document.querySelector("#reset-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector("button[type=submit]");
+  button.disabled = true;
+  setError("#reset-error", "");
+  try {
+    const result = await api("/api/password-reset", {
+      method: "POST",
+      body: JSON.stringify({
+        username: document.querySelector("#reset-username").value,
+        resetToken: document.querySelector("#reset-code").value,
+        password: document.querySelector("#reset-password").value,
+      }),
+    });
+    storeAccount(result);
+  } catch (error) {
+    setError("#reset-error", error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+document.querySelector("#show-create").addEventListener("click", () => showAccountForm("create-account-form"));
+document.querySelector("#show-login").addEventListener("click", () => showAccountForm("login-form"));
+document.querySelector("#show-recovery").addEventListener("click", () => showAccountForm("recovery-form"));
+document.querySelector("#show-login-from-recovery").addEventListener("click", () => showAccountForm("login-form"));
+document.querySelector("#show-reset-from-recovery").addEventListener("click", () => showAccountForm("reset-form"));
+document.querySelector("#switch-account").addEventListener("click", () => {
+  socket?.disconnect();
+  localStorage.removeItem(accountKey);
+  account = null;
+  activePeer = null;
+  showOnboarding();
+  showAccountForm("login-form");
+});
+
+for (const id of ["install-app", "install-app-app"]) {
+  document.querySelector(`#${id}`).addEventListener("click", installApp);
+}
 
 document.querySelector("#search-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -435,15 +597,42 @@ document.querySelector("#report-peer").addEventListener("click", async () => {
 });
 
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("/sw.js").catch((error) => {
+  navigator.serviceWorker.register("/sw.js", { scope: "/", updateViaCache: "none" }).then((registration) => {
+    if (registration.waiting) showUpdateNotice(registration.waiting);
+    registration.addEventListener("updatefound", () => {
+      const worker = registration.installing;
+      worker?.addEventListener("statechange", () => {
+        if (worker.state === "installed" && navigator.serviceWorker.controller) {
+          showUpdateNotice(worker);
+        }
+      });
+    });
+  }).catch((error) => {
     console.error("Could not register the app service worker:", error);
   });
 }
 
+function showUpdateNotice(worker) {
+  if (!window.confirm("A Noor Chat update is ready. Reload to use the latest version?")) return;
+  worker.postMessage("SKIP_WAITING");
+}
+
+let refreshingForUpdate = false;
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (refreshingForUpdate) return;
+    refreshingForUpdate = true;
+    location.reload();
+  });
+}
+
+updateInstallControls();
 if (account) {
   api("/api/me")
     .then((profile) => {
       account.nickname = profile.nickname;
+      account.username = profile.username;
+      localStorage.setItem(accountKey, JSON.stringify(account));
       showApp();
     })
     .catch((error) => {
@@ -453,4 +642,9 @@ if (account) {
     });
 } else {
   showOnboarding();
+  const resetCode = new URLSearchParams(location.search).get("reset");
+  if (resetCode) {
+    document.querySelector("#reset-code").value = resetCode;
+    showAccountForm("reset-form");
+  }
 }

@@ -1,12 +1,12 @@
 # Noor Chat
 
-Noor Chat is an installable, anonymous one-to-one messaging app. Users create a nickname and a unique share link; anyone with that link can open it, search its ID, and start a conversation.
+Noor Chat is an installable messaging app. Users create a unique username and password plus a display nickname; they can share a chat link or be found by username.
 
 ## Privacy and account behavior
 
 **Messages are not end-to-end encrypted.** Message text is sent to and stored by the server, and an authenticated administrator can review and delete messages. The app tells users this before account creation and in the chat screen. Render HTTPS protects network traffic in transit, but it does not prevent server operators from accessing message content.
 
-There is no password-based sign-in for regular accounts. Each account is tied to the browser where it was created. The private account token is stored in that browser's local storage; clearing browser data or moving to a new device loses access to the account. The share link contains only the account's public ID, not its private token. Bans apply to that account ID; because there is no verified identity, a person can create a new anonymous account.
+Passwords are salted and hashed with Node.js scrypt. Account tokens remain in the browser's local storage so existing accounts continue working; clearing browser data loses the local session, but users can sign in again with username and password. Older accounts created before passwords were introduced can request admin-reviewed recovery. The administrator must independently verify a user's identity before sharing a single-use recovery code through a trusted channel.
 
 The app administrator can see current online status and account IDs, review and delete messages, send notifications, ban/unban accounts, and reply to user reports. Set `ADMIN_PHONE`, `ADMIN_EMAIL`, and `ADMIN_KEY`; all three must match exactly to create an admin session. Keep all admin secrets in Render environment settings. Admin sessions expire after one hour.
 
@@ -29,7 +29,17 @@ The server creates its database tables at startup. `npm run dev` restarts the se
 4. For a database connection that requires TLS, set `DATABASE_SSL` to `true`; keep certificate verification enabled.
 5. Once deployed, visit `/adminxtream` and enter the configured phone number, email, and admin key.
 
-Render's HTTPS URL is required for browser installation of the PWA and secure network transport. Do not commit environment secrets to this repository.
+Render's HTTPS URL is required for browser installation of the PWA and secure network transport. `render.yaml` documents the existing Node service build/start and health-check commands; it intentionally does not declare or overwrite database credentials. Keep existing `DATABASE_URL`, `DATABASE_SSL`, and admin secret values in Render's dashboard. Do not commit environment secrets to this repository.
+
+## Install as an app
+
+Open the HTTPS site in Chrome. If the browser offers native installation, Noor Chat shows an **Install Noor Chat** button that opens the real browser prompt. Otherwise, use Chrome's menu → **Install app** / **Add to Home screen**. The service worker caches only public app shell assets and an offline help page; it never stores API responses, messages, or admin data.
+
+## Android APK
+
+The `android/` folder is a native Android WebView shell for `com.noorchat.app`, with the Noor Chat launcher artwork, HTTPS-only navigation, microphone permission handling, and file-picker support. The GitHub Actions workflow builds an installable debug APK on pushes to `main` and on manual dispatch. The workflow uploads `noor-chat-android-apk`; download the `.apk` file from the run's **Artifacts** section.
+
+For a signed release build, configure GitHub repository Actions secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEYSTORE_PASSWORD`, and `ANDROID_KEY_PASSWORD`. Generate and store the signing keystore securely outside the repository. Without these secrets, the workflow intentionally produces only the debug APK. This is a native WebView APK, not a Trusted Web Activity, so Digital Asset Links are not required.
 
 ## Technical overview
 
@@ -38,3 +48,4 @@ Render's HTTPS URL is required for browser installation of the PWA and secure ne
 - PostgreSQL stores accounts, messages, and pending notifications.
 - The admin dashboard is at `/adminxtream`; it requires the configured phone, email, and key and uses an HttpOnly one-hour session cookie.
 - The service worker caches only the app shell, not API responses or messages.
+- Password recovery requests are reviewed at the admin dashboard; recovery codes are single-use and expire after 30 minutes.

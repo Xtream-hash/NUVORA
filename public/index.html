@@ -3,10 +3,18 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#111827">
-    <meta name="description" content="Private one-to-one conversations on Noor Chat.">
+    <meta name="theme-color" content="#090d2a">
+    <meta name="application-name" content="Noor Chat">
+    <meta name="apple-mobile-web-app-title" content="Noor Chat">
+    <meta name="description" content="Connect with your people on Noor Chat.">
+    <meta property="og:title" content="Noor Chat">
+    <meta property="og:description" content="Connect with your people on Noor Chat.">
+    <meta property="og:image" content="https://noor-chat-80n1.onrender.com/app-icon-512.png">
+    <meta property="og:type" content="website">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+    <link rel="icon" href="/favicon.png" type="image/png">
     <link rel="manifest" href="/manifest.webmanifest">
-    <link rel="icon" href="/app-icon.png" type="image/png">
+    <link rel="icon" href="/favicon.png" type="image/png">
     <link rel="stylesheet" href="/styles.css">
     <title>Noor Chat</title>
   </head>
@@ -14,12 +22,16 @@
     <main id="onboarding" class="onboarding hidden">
       <section class="welcome-card">
         <a class="brand" href="/" aria-label="Noor Chat home">
-          <span class="brand-mark">n</span><span>Noor<span class="brand-light">Chat</span></span>
+          <img class="brand-mark" src="/app-icon-192.png" alt=""><span>Noor<span class="brand-light"> Chat</span></span>
         </a>
         <div class="welcome-copy">
           <p class="eyebrow">A little closer, wherever you are</p>
           <h1>Your conversations,<br><span>your way.</span></h1>
-          <p class="subtle">Choose a nickname to create your chat link. No phone number or email needed.</p>
+          <p class="subtle">Sign in to your account or create a secure Noor Chat profile.</p>
+        </div>
+        <div class="account-switch">
+          <button id="show-create" class="account-tab selected" type="button">Create account</button>
+          <button id="show-login" class="account-tab" type="button">Log in</button>
         </div>
         <form id="create-account-form" class="stack">
           <label for="username">Username</label>
@@ -27,6 +39,8 @@
           <p id="username-status" class="field-status" role="status"></p>
           <label for="nickname">Display nickname</label>
           <input id="nickname" name="nickname" minlength="2" maxlength="32" placeholder="e.g. Noor" autocomplete="nickname" required>
+          <label for="create-password">Password</label>
+          <input id="create-password" type="password" minlength="12" maxlength="128" autocomplete="new-password" placeholder="At least 12 characters and one number" required>
           <div class="consent-stack">
             <label><input id="terms-accepted" type="checkbox" required> I accept the <a href="/terms" target="_blank" rel="noopener">Terms of Use</a>.</label>
             <label><input id="privacy-accepted" type="checkbox" required> I accept the <a href="/privacy" target="_blank" rel="noopener">Privacy Policy</a>.</label>
@@ -35,7 +49,42 @@
           <button class="button primary" type="submit">Create my chat space <span aria-hidden="true">→</span></button>
           <p id="onboarding-error" class="error-message" role="alert"></p>
         </form>
-        <p class="privacy-note">Messages are stored on our server and can be read by the app administrator; chats are not end-to-end encrypted. Your account is saved only in this browser, so clearing its data means losing access.</p>
+        <form id="login-form" class="stack hidden">
+          <label for="login-username">Username</label>
+          <input id="login-username" autocomplete="username" autocapitalize="none" required>
+          <label for="login-password">Password</label>
+          <input id="login-password" type="password" autocomplete="current-password" required>
+          <button class="button primary" type="submit">Log in <span aria-hidden="true">→</span></button>
+          <p id="login-error" class="error-message" role="alert"></p>
+          <button id="show-recovery" class="text-button" type="button">Forgot password?</button>
+        </form>
+        <form id="recovery-form" class="stack hidden">
+          <p class="subtle">Send a recovery request for administrator review. If approved, you’ll receive a one-time reset code through a verified contact channel.</p>
+          <label for="recovery-username">Username</label>
+          <input id="recovery-username" autocomplete="username" autocapitalize="none" required>
+          <label for="recovery-email">Recovery email</label>
+          <input id="recovery-email" type="email" autocomplete="email" required>
+          <label for="recovery-details">Details (optional)</label>
+          <textarea id="recovery-details" maxlength="1000" rows="3"></textarea>
+          <button class="button primary" type="submit">Request account recovery</button>
+          <p id="recovery-error" class="error-message" role="alert"></p>
+          <button id="show-reset-from-recovery" class="text-button" type="button">I have a one-time reset code</button>
+          <button id="show-login-from-recovery" class="text-button" type="button">Back to login</button>
+        </form>
+        <form id="reset-form" class="stack hidden">
+          <p class="subtle">Enter the one-time code provided by Noor Chat support.</p>
+          <label for="reset-username">Username</label>
+          <input id="reset-username" autocomplete="username" required>
+          <label for="reset-code">One-time reset code</label>
+          <input id="reset-code" autocomplete="one-time-code" required>
+          <label for="reset-password">New password</label>
+          <input id="reset-password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required>
+          <button class="button primary" type="submit">Save new password</button>
+          <p id="reset-error" class="error-message" role="alert"></p>
+        </form>
+        <button id="install-app" class="button install-button hidden" type="button">Install Noor Chat</button>
+        <p id="install-help" class="install-help hidden"></p>
+        <p class="privacy-note">Messages are stored on our server and can be read by the app administrator; chats are not end-to-end encrypted. Your sign-in session is saved in this browser. You can log in on another device with your username and password.</p>
       </section>
       <div class="welcome-decoration decoration-one"></div>
       <div class="welcome-decoration decoration-two"></div>
@@ -45,11 +94,12 @@
       <aside class="sidebar">
         <header class="sidebar-header">
           <a class="brand" href="/" aria-label="Noor Chat home">
-            <span class="brand-mark">n</span><span>Noor<span class="brand-light">Chat</span></span>
+            <img class="brand-mark" src="/app-icon-192.png" alt=""><span>Noor<span class="brand-light"> Chat</span></span>
           </a>
+          <div class="sidebar-actions"><button id="install-app-app" class="button install-button-small hidden" type="button">Install</button>
           <button id="share-button" class="icon-button" type="button" aria-label="Share my chat link" title="Share my link">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L7 9m5-5 5 5M5 14v5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5"/></svg>
-          </button>
+          </button></div>
         </header>
 
         <section class="profile-card">
@@ -57,7 +107,9 @@
           <div class="profile-copy">
             <span class="profile-label">YOUR SPACE</span>
             <strong id="my-name">Noor</strong>
+            <span id="my-username" class="profile-id"></span>
             <span id="my-id" class="profile-id"></span>
+            <button id="switch-account" class="text-button" type="button">Switch account</button>
           </div>
           <button id="copy-link" class="copy-button" type="button" title="Copy your link" aria-label="Copy your chat link">
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>
@@ -83,7 +135,7 @@
 
       <section id="chat-panel" class="chat-panel">
         <div id="chat-empty" class="chat-empty">
-          <div class="empty-orbit"><div class="empty-logo">n</div><span class="orbit-dot dot-a"></span><span class="orbit-dot dot-b"></span><span class="orbit-dot dot-c"></span></div>
+          <div class="empty-orbit"><img class="empty-logo" src="/app-icon-192.png" alt=""><span class="orbit-dot dot-a"></span><span class="orbit-dot dot-b"></span><span class="orbit-dot dot-c"></span></div>
           <h1>Make room for a<br><span>good conversation.</span></h1>
           <p>Find a friend by their Noor Chat link or invite them to yours.</p>
           <button id="copy-link-empty" class="button secondary" type="button">Share your chat link <span aria-hidden="true">↗</span></button>

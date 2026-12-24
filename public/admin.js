@@ -27,6 +27,7 @@ function showDashboard() {
   dashboard.classList.remove("hidden");
   loadUsers();
   loadReports();
+  loadResetRequests();
 }
 
 async function loadUsers() {
@@ -188,6 +189,96 @@ async function loadReports() {
   }
 }
 
+async function loadResetRequests() {
+  const container = document.querySelector("#reset-requests");
+  container.replaceChildren();
+  try {
+    const requests = await adminApi("/api/admin/password-reset-requests");
+    document.querySelector("#reset-request-count").textContent = requests.length;
+    for (const request of requests) {
+      const card = document.createElement("article");
+      card.className = "admin-report";
+      const title = document.createElement("strong");
+      title.textContent = `@${request.username} · ${request.nickname}`;
+      const email = document.createElement("p");
+      email.textContent = `Recovery contact: ${request.recovery_email}`;
+      const details = document.createElement("p");
+      details.textContent = request.details || "No details provided.";
+      const actions = document.createElement("div");
+      actions.className = "report-actions";
+      const approve = document.createElement("button");
+      approve.type = "button";
+      approve.className = "notify-button";
+      approve.textContent = "Approve & issue code";
+      approve.addEventListener("click", () => approveResetRequest(request.id, card));
+      const deny = document.createElement("button");
+      deny.type = "button";
+      deny.className = "ban-button";
+      deny.textContent = "Deny";
+      deny.addEventListener("click", () => denyResetRequest(request.id));
+      actions.append(approve, deny);
+      card.append(title, email, details, actions);
+      container.append(card);
+    }
+    if (!requests.length) {
+      const empty = document.createElement("div");
+      empty.className = "admin-empty";
+      empty.textContent = "No pending recovery requests.";
+      container.append(empty);
+    }
+  } catch (error) {
+    document.querySelector("#admin-error").textContent = error.message;
+  }
+}
+
+async function approveResetRequest(requestId, card) {
+  const confirmed = window.confirm("Have you independently verified this person through a trusted contact channel?");
+  if (!confirmed) return;
+  try {
+    const result = await adminApi(`/api/admin/password-reset-requests/${encodeURIComponent(requestId)}/approve`, {
+      method: "POST",
+    });
+    const note = document.createElement("p");
+    note.className = "reset-code-note";
+    note.textContent = `${result.instruction} Expires in ${result.expiresInMinutes} minutes.`;
+    const code = document.createElement("input");
+    code.readOnly = true;
+    code.value = result.resetToken;
+    code.setAttribute("aria-label", "One-time reset code to share after identity verification");
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "notify-button";
+    copy.textContent = "Copy one-time code";
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(code.value);
+        copy.textContent = "Copied";
+      } catch {
+        code.select();
+        document.execCommand("copy");
+      }
+    });
+    card.replaceChildren(note, code, copy);
+    const count = document.querySelector("#reset-request-count");
+    count.textContent = Math.max(0, Number(count.textContent) - 1);
+  } catch (error) {
+    document.querySelector("#admin-error").textContent = error.message;
+  }
+}
+
+async function denyResetRequest(requestId) {
+  if (!window.confirm("Deny this password recovery request?")) return;
+  try {
+    await adminApi(`/api/admin/password-reset-requests/${encodeURIComponent(requestId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status: "denied" }),
+    });
+    await loadResetRequests();
+  } catch (error) {
+    document.querySelector("#admin-error").textContent = error.message;
+  }
+}
+
 async function updateReport(reportId, reply, status) {
   try {
     await adminApi(`/api/admin/reports/${encodeURIComponent(reportId)}`, {
@@ -262,11 +353,12 @@ document.querySelector("#admin-login-form").addEventListener("submit", async (ev
 document.querySelector("#admin-logout").addEventListener("click", async () => {
   try {
     await adminApi("/api/admin/logout", { method: "POST" });
-  } catch {
+    showLogin();
+  } catch (error) {
+    document.querySelector("#admin-error").textContent = error.message;
   }
-  showLogin();
 });
 
-adminApi("/api/admin/users")
-  .then(() => showDashboard())
-  .catch(() => showLogin());
+adminApi("/api/admin/session")
+  .then((session) => (session.authenticated ? showDashboard() : showLogin()))
+  .catch((error) => showLogin(error.message));

@@ -11,6 +11,7 @@ import {
   normalizeEmail,
   normalizeUsername,
   validMessage,
+  validNickname,
   validPassword,
   validReport,
   validUserId,

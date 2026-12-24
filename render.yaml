@@ -3,6 +3,8 @@ services:
     name: noor-chat
     runtime: node
     plan: free
+    repo: https://github.com/xtream2207/Noor-Chat
+    branch: main
     buildCommand: npm ci
     startCommand: npm start
     healthCheckPath: /api/health

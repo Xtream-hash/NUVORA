@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.weight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
@@ -117,22 +118,6 @@ private val ErrorRed = Color(0xFFFF858C)
 class MainActivity : ComponentActivity() {
     private val accountViewModel: AccountViewModel by viewModels {
         AccountViewModel.Factory(applicationContext)
-    }
-
-    fun trustContact(userId: String) = perform {
-        val trusted = requireRepository().trustContact(userId)
-        val fingerprint = trusted.publicKey?.let {
-            com.nuvora.app.data.NativeCrypto(state.value.session?.id ?: "").fingerprint(it)
-        }
-        val currentContact = mutableState.value.contact
-        mutableState.value = mutableState.value.copy(
-            contact = currentContact?.copy(encryptionFingerprint = fingerprint),
-            contactKeyVerified = fingerprint != null &&
-                trusted.trustedPublicKeyFingerprint == fingerprint,
-            notice = "Safety code verified and pinned on this device.",
-            error = null,
-        )
-        syncOnce()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -289,6 +274,22 @@ class AccountViewModel(private val context: Context) : ViewModel() {
     fun sendMessage(userId: String, text: String) = perform {
         val notice = requireRepository().sendMessage(userId, text)
         mutableState.value = mutableState.value.copy(notice = notice, error = null)
+        syncOnce()
+    }
+
+    fun trustContact(userId: String) = perform {
+        val trusted = requireRepository().trustContact(userId)
+        val fingerprint = trusted.publicKey?.let {
+            com.nuvora.app.data.NativeCrypto(state.value.session?.id ?: "").fingerprint(it)
+        }
+        val currentContact = mutableState.value.contact
+        mutableState.value = mutableState.value.copy(
+            contact = currentContact?.copy(encryptionFingerprint = fingerprint),
+            contactKeyVerified = fingerprint != null &&
+                trusted.trustedPublicKeyFingerprint == fingerprint,
+            notice = "Safety code verified and pinned on this device.",
+            error = null,
+        )
         syncOnce()
     }
 
@@ -787,7 +788,6 @@ private fun LoginScreen(
 ) {
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
-    var accepted by remember { mutableStateOf(false) }
     AuthLayout(
         eyebrow = "WELCOME BACK",
         title = "Your people,\none tap away.",
@@ -817,6 +817,7 @@ private fun RegisterScreen(
     var nickname by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var accepted by remember { mutableStateOf(false) }
     AuthLayout(
         eyebrow = "JOIN NUVORA",
         title = "Create your\naccount.",
@@ -1582,25 +1583,25 @@ private fun Avatar(name: String, large: Boolean = false, size: androidx.compose.
     ) {
         Text(name.take(1).uppercase(), color = IceWhite, fontSize = if (large) 27.sp else 18.sp, fontWeight = FontWeight.Bold)
     }
+}
 
-    @Composable
-    private fun PhotoAvatar(name: String, photoUrl: String?, size: androidx.compose.ui.unit.Dp) {
-        val bitmap = remember(photoUrl) {
-            runCatching {
-                val encoded = photoUrl?.substringAfter("base64,") ?: return@runCatching null
-                val bytes = Base64.decode(encoded, Base64.DEFAULT)
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-            }.getOrNull()
-        }
-        if (bitmap == null) {
-            Avatar(name, size = size)
-        } else {
-            Image(
-                bitmap = bitmap,
-                contentDescription = "$name profile photo",
-                modifier = Modifier.size(size).clip(CircleShape),
-            )
-        }
+@Composable
+private fun PhotoAvatar(name: String, photoUrl: String?, size: androidx.compose.ui.unit.Dp) {
+    val bitmap = remember(photoUrl) {
+        runCatching {
+            val encoded = photoUrl?.substringAfter("base64,") ?: return@runCatching null
+            val bytes = Base64.decode(encoded, Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+        }.getOrNull()
+    }
+    if (bitmap == null) {
+        Avatar(name, size = size)
+    } else {
+        Image(
+            bitmap = bitmap,
+            contentDescription = "$name profile photo",
+            modifier = Modifier.size(size).clip(CircleShape),
+        )
     }
 }
 

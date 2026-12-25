@@ -105,8 +105,7 @@ abstract class NuvoraDatabase : RoomDatabase() {
                     NuvoraDatabase::class.java,
                     "nuvora-native.db",
                 )
-                    .addMigrations(MIGRATION_1_2)
-                    .addMigrations(MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { instance = it }
             }
@@ -117,13 +116,13 @@ abstract class NuvoraDatabase : RoomDatabase() {
                     "ALTER TABLE native_contacts ADD COLUMN trustedPublicKeyFingerprint TEXT",
                 )
             }
+        }
 
-            private val MIGRATION_2_3 = object : Migration(2, 3) {
-                override fun migrate(database: SupportSQLiteDatabase) {
-                    database.execSQL(
-                        "ALTER TABLE native_messages ADD COLUMN conversationType TEXT NOT NULL DEFAULT 'direct'",
-                    )
-                }
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    "ALTER TABLE native_messages ADD COLUMN conversationType TEXT NOT NULL DEFAULT 'direct'",
+                )
             }
         }
     }

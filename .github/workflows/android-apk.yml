@@ -50,7 +50,7 @@ jobs:
 
       - name: Build native NUVORA debug APK
         working-directory: android
-        run: gradle --no-daemon --stacktrace assembleDebug
+        run: gradle --no-daemon --info --stacktrace assembleDebug
 
       - name: Build signed release APK when signing secrets are configured
         if: ${{ github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' }}

@@ -958,31 +958,33 @@ private fun HomeHub(
                 TextButton(onClick = onProfile) { Text(state.profile?.nickname?.take(1)?.uppercase() ?: "◉", color = IceWhite) }
             }
             ConnectionBanner(state.connection, state.encryptionReady)
-            when (tab) {
-                "Chats" -> ChatsPage(state, onOpenChat, onContacts = { tab = "Contacts" }, onRefresh = viewModel::refresh)
-                "Contacts" -> ContactsPage(
-                    state = state,
-                    onSearch = viewModel::loadContact,
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                when (tab) {
+                    "Chats" -> ChatsPage(state, onOpenChat, onContacts = { tab = "Contacts" }, onRefresh = viewModel::refresh)
+                    "Contacts" -> ContactsPage(
+                        state = state,
+                        onSearch = viewModel::loadContact,
                         onOpen = { user -> onOpenChat(user.id, user.nickname) },
-                )
-                "Groups" -> GroupsPage(state, viewModel, onCreateGroup)
-                "Channels" -> UnsupportedPage(
-                    title = "Channels",
-                    subtitle = "The connected Render backend does not currently expose channel APIs. No mock channels are shown.",
-                    icon = "◉",
-                )
-                "Calls" -> UnsupportedPage(
-                    title = "Voice & video calls",
-                    subtitle = "Calling is not available from the connected backend yet. NUVORA will not start a fake call.",
-                    icon = "⌕",
-                )
-                else -> SettingsPage(
-                    state = state,
-                    onPrivacy = viewModel::setPrivacy,
-                    onLogout = viewModel::logout,
-                    onProfile = onProfile,
-                    onNotifications = onNotifications,
-                )
+                    )
+                    "Groups" -> GroupsPage(state, viewModel, onCreateGroup)
+                    "Channels" -> UnsupportedPage(
+                        title = "Channels",
+                        subtitle = "The connected Render backend does not currently expose channel APIs. No mock channels are shown.",
+                        icon = "◉",
+                    )
+                    "Calls" -> UnsupportedPage(
+                        title = "Voice & video calls",
+                        subtitle = "Calling is not available from the connected backend yet. NUVORA will not start a fake call.",
+                        icon = "⌕",
+                    )
+                    else -> SettingsPage(
+                        state = state,
+                        onPrivacy = viewModel::setPrivacy,
+                        onLogout = viewModel::logout,
+                        onProfile = onProfile,
+                        onNotifications = onNotifications,
+                    )
+                }
             }
             BottomNavigation(selected = tab, onSelect = { tab = it })
         }
@@ -996,30 +998,32 @@ private fun ChatsPage(
     onContacts: () -> Unit,
     onRefresh: () -> Unit,
 ) {
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text("Chats", color = IceWhite, fontSize = 27.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-        TextButton(onClick = onRefresh) { Text("Sync", color = ElectricBlue) }
-        TextButton(onClick = onContacts) { Text("+ New", color = IceWhite) }
-    }
-    if (state.conversations.isEmpty()) {
-        EmptyState(
-            icon = "✦",
-            title = "Your conversations start here",
-            subtitle = "Find someone by username to begin an encrypted conversation.",
-            action = "Find people",
-            onAction = onContacts,
-        )
-    } else {
-        LazyColumn(Modifier.weight(1f), contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 12.dp)) {
-            items(state.conversations, key = { it.id }) { chat ->
-                ChatRow(chat) { onOpenChat(chat.id, chat.nickname) }
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Chats", color = IceWhite, fontSize = 27.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            TextButton(onClick = onRefresh) { Text("Sync", color = ElectricBlue) }
+            TextButton(onClick = onContacts) { Text("+ New", color = IceWhite) }
+        }
+        if (state.conversations.isEmpty()) {
+            EmptyState(
+                icon = "✦",
+                title = "Your conversations start here",
+                subtitle = "Find someone by username to begin an encrypted conversation.",
+                action = "Find people",
+                onAction = onContacts,
+            )
+        } else {
+            LazyColumn(Modifier.weight(1f), contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 12.dp)) {
+                items(state.conversations, key = { it.id }) { chat ->
+                    ChatRow(chat) { onOpenChat(chat.id, chat.nickname) }
+                }
             }
         }
+        Feedback(state)
     }
-    Feedback(state)
 }
 
 @Composable
@@ -1048,7 +1052,7 @@ private fun ContactsPage(
     onOpen: (UserProfile) -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
-    Column(Modifier.weight(1f).padding(horizontal = 18.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
         Text("Contacts", color = IceWhite, fontSize = 27.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(14.dp))
         NuvoraField(query, { query = it }, "Search by username", leading = "⌕")
@@ -1097,7 +1101,7 @@ private fun ContactsPage(
 @Composable
 private fun GroupsPage(state: AppState, viewModel: AccountViewModel, onCreate: () -> Unit) {
     var query by remember { mutableStateOf("") }
-    Column(Modifier.weight(1f).padding(horizontal = 18.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Groups", color = IceWhite, fontSize = 27.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
             TextButton(onClick = onCreate) { Text("+ Create", color = ElectricBlue) }
@@ -1451,7 +1455,7 @@ private fun SettingsPage(
     onProfile: () -> Unit,
     onNotifications: () -> Unit,
 ) {
-    Column(Modifier.weight(1f).padding(horizontal = 18.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
         Text("Settings", color = IceWhite, fontSize = 27.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(12.dp))
         GlassCard {
@@ -1503,7 +1507,7 @@ private fun NotificationsScreen(state: AppState, onBack: () -> Unit, onRefresh: 
 @Composable
 private fun UnsupportedPage(title: String, subtitle: String, icon: String) {
     Column(
-        Modifier.weight(1f).fillMaxWidth().padding(22.dp),
+        Modifier.fillMaxSize().padding(22.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {

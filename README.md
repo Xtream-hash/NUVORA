@@ -1,10 +1,12 @@
-# Noor Chat
+# NUVORA
 
-Noor Chat is an installable messaging app. Users create a unique username and password plus a display nickname; they can share a chat link or be found by username.
+NUVORA is a native Android client for the existing Render-backed messaging service. The browser client and `/adminxtream` remain in the repository for legacy administration and account/data continuity.
 
 ## Privacy and account behavior
 
-**Messages are not end-to-end encrypted.** Message text is sent to and stored by the server, and an authenticated administrator can review and delete messages. The app tells users this before account creation and in the chat screen. Render HTTPS protects network traffic in transit, but it does not prevent server operators from accessing message content.
+Legacy browser messages and previously stored message history are still plaintext in the existing PostgreSQL tables; they have not been removed or converted. New native text messages use AES-GCM content encryption, RSA-OAEP recipient key wrapping, and RSA signatures. The Android app keeps private keys in Android Keystore and stores its local message body encrypted in Room. The server queues only the encrypted envelope, clears it after the recipient confirms local storage, and expires undelivered envelopes after seven days. It retains temporary message IDs and delivery/read timestamps for receipts.
+
+The native client displays a safety-code fingerprint and gates sending and inbox acknowledgement until the user compares and pins the contact key on-device. Public keys are still initially delivered by the server, and this protocol has not received an independent cryptographic audit; do not treat it as a high-risk-communications guarantee. Do not describe legacy browser messaging as encrypted.
 
 Passwords are salted and hashed with Node.js scrypt. Account tokens remain in the browser's local storage so existing accounts continue working; clearing browser data loses the local session, but users can sign in again with username and password. Older accounts created before passwords were introduced can request admin-reviewed recovery. The administrator must independently verify a user's identity before sharing a single-use recovery code through a trusted channel.
 
@@ -39,9 +41,9 @@ Open the HTTPS site in Chrome. If the browser offers native installation, Noor C
 
 ## Android app
 
-The `android/` project is being migrated to a standalone Kotlin/Jetpack Compose app with application ID `com.nuvora.app`. Its current native milestone includes account registration/sign-in against the existing HTTPS API, Android Keystore-encrypted session token storage, and conversation-list synchronization. It does not embed the website or use a WebView.
+The `android/` project is a standalone Kotlin/Jetpack Compose application with application ID `com.nuvora.app`; it has no WebView. Implemented native screens include welcome, registration, sign-in, recovery, chats, direct conversations, contacts, group discovery/create/join, profile photo, settings/privacy, notifications, channels/calls status, and navigation. Native text messaging uses the encrypted temporary inbox APIs, local Room history, delivery/read ticks, presence heartbeats, and WorkManager synchronization.
 
-The native client is not yet feature-complete: offline message caching/outbox, real-time native transport, encrypted messaging, push notifications, and chat composition are not implemented. The GitHub Actions workflow builds a debug APK on pushes to `main` and on manual dispatch, uploading it as `nuvora-native-android`. Download the APK from a successful workflow run's **Artifacts** section. A local APK could not be built in the current development environment because the Android SDK and Gradle are unavailable.
+Channels and calling are not supported by the existing backend; their native screens state this rather than simulating features. Native groups can be discovered, joined, and created, but encrypted group messaging, attachments, and FCM push delivery are not implemented. Foreground synchronization polls the HTTPS API; no native WebSocket service is currently exposed. The GitHub Actions workflow builds a debug APK on pushes to `main` and on manual dispatch, uploading it as `nuvora-native-android`. Download the APK from a successful workflow run's **Artifacts** section.
 
 For a signed release build, configure GitHub repository Actions secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEYSTORE_PASSWORD`, and `ANDROID_KEY_PASSWORD`. Generate and store the signing keystore securely outside the repository. Without these secrets, the workflow intentionally produces only the debug APK.
 
@@ -49,8 +51,8 @@ For a signed release build, configure GitHub repository Actions secrets `ANDROID
 
 - Express serves the PWA and JSON APIs.
 - Socket.IO provides live message delivery.
-- PostgreSQL stores accounts, profile photos, public group listings and memberships, messages, group messages, and pending notifications.
-- The native Android app uses Kotlin, Jetpack Compose, Retrofit/OkHttp, DataStore, Room, and WorkManager dependencies. Push notification delivery and native real-time transport still require implementation and server configuration.
+- PostgreSQL stores existing accounts, profile photos, groups/memberships, legacy messages, and notifications. Native pending encrypted envelopes are added in a separate table; schema startup only adds tables/columns/indexes and does not drop or rewrite the existing message data.
+- The native Android app uses Kotlin, Jetpack Compose, Retrofit/OkHttp, DataStore, Room, and WorkManager.
 - The admin dashboard is at `/adminxtream`; it requires the configured phone, email, and key and uses an HttpOnly one-hour session cookie.
 - The service worker caches only the app shell, not API responses or messages.
 - Password recovery requests are reviewed at the admin dashboard; recovery codes are single-use and expire after 30 minutes.

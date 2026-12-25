@@ -12,6 +12,8 @@ import {
   normalizeUsername,
   validGroupName,
   validMessage,
+  validNativeEnvelope,
+  validNativePublicKey,
   validNickname,
   validPassword,
   validReport,
@@ -44,6 +46,7 @@ const accountLoginAttempts = new Map();
 const resetRequestAttempts = new Map();
 const usernameCheckAttempts = new Map();
 const userActionAttempts = new Map();
+const nativeMessageAttempts = new Map();
 const adminSessionCookie = "noor_admin_session";
 const adminSessionLifetimeMs = 60 * 60 * 1000;
 const mediaTypes = {
@@ -328,7 +331,7 @@ app.post("/api/login", async (req, res, next) => {
     }
     const token = randomBytes(32).toString("base64url");
     await pool.query(
-      "UPDATE users SET token_hash = $2, last_seen_at = NOW() WHERE id = $1",
+      "UPDATE users SET token_hash = $2, last_seen_at = NOW() - INTERVAL '2 minutes' WHERE id = $1",
       [user.id, hashToken(token)],
     );
     accountLoginAttempts.delete(key);
@@ -481,10 +484,24 @@ app.post("/api/users", async (req, res, next) => {
   }
 });
 
+app.post("/api/logout", requireUser, async (req, res, next) => {
+  try {
+    await pool.query(
+      "UPDATE users SET token_hash = $2, last_seen_at = NOW() WHERE id = $1",
+      [req.user.id, hashToken(randomBytes(32).toString("base64url"))],
+    );
+    res.json({ authenticated: false });
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.get("/api/me", requireUser, async (req, res, next) => {
   try {
     const { rows } = await pool.query(
-      `SELECT id, username, nickname, profile_photo_type,
+      `SELECT id, username, nickname, profile_photo_type, show_last_seen,
+              last_seen_at > NOW() - INTERVAL '90 seconds' AS online,
+              CASE WHEN show_last_seen THEN last_seen_at ELSE NULL END AS last_seen_at,
               encode(profile_photo_data, 'base64') AS profile_photo_base64
        FROM users WHERE id = $1`,
       [req.user.id],
@@ -495,6 +512,9 @@ app.get("/api/me", requireUser, async (req, res, next) => {
       username: profile.username,
       nickname: profile.nickname,
       photo_url: mediaDataUrl(profile.profile_photo_type, profile.profile_photo_base64),
+      online: profile.show_last_seen ? profile.online : null,
+      last_seen_at: profile.last_seen_at,
+      show_last_seen: profile.show_last_seen,
     });
   } catch (error) {
     next(error);
@@ -516,6 +536,232 @@ app.put("/api/me/photo", requireUser, async (req, res, next) => {
     const photoUrl = mediaDataUrl(mediaType, base64);
     io.emit("profile:updated", { id: req.user.id });
     res.json({ photo_url: photoUrl });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/native/settings", requireUser, async (req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      "SELECT show_last_seen FROM users WHERE id = $1",
+      [req.user.id],
+    );
+    if (!rows[0]) return res.status(404).json({ error: "Account was not found." });
+    res.json({ show_last_seen: rows[0].show_last_seen });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.patch("/api/native/settings", requireUser, async (req, res, next) => {
+  if (typeof req.body?.showLastSeen !== "boolean") {
+    return res.status(400).json({ error: "Choose whether last-seen visibility is enabled." });
+  }
+  try {
+    const { rows } = await pool.query(
+      "UPDATE users SET show_last_seen = $2 WHERE id = $1 RETURNING show_last_seen",
+      [req.user.id, req.body.showLastSeen],
+    );
+    if (!rows[0]) return res.status(404).json({ error: "Account was not found." });
+    res.json({ show_last_seen: rows[0].show_last_seen });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/native/presence", requireUser, async (req, res, next) => {
+  try {
+    await pool.query("UPDATE users SET last_seen_at = NOW() WHERE id = $1", [req.user.id]);
+    res.json({ status: "ok" });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.put("/api/native/key", requireUser, async (req, res, next) => {
+  const publicKey = req.body?.publicKey;
+  if (!validNativePublicKey(publicKey)) {
+    return res.status(400).json({ error: "A valid RSA public key is required." });
+  }
+  try {
+    await pool.query("UPDATE users SET native_public_key = $2 WHERE id = $1", [req.user.id, publicKey]);
+    res.json({ registered: true });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/native/users/:userId/key", requireUser, async (req, res, next) => {
+  if (!validUserId(req.params.userId)) return res.status(400).json({ error: "Invalid user ID." });
+  try {
+    const { rows } = await pool.query(
+      `SELECT native_public_key, show_last_seen,
+              last_seen_at > NOW() - INTERVAL '90 seconds' AS online,
+              CASE WHEN show_last_seen THEN last_seen_at ELSE NULL END AS last_seen_at
+       FROM users WHERE id = $1 AND banned = FALSE`,
+      [req.params.userId],
+    );
+    if (!rows[0]) return res.status(404).json({ error: "That account is unavailable." });
+    if (!rows[0].native_public_key) {
+      return res.status(409).json({ error: "This account has not registered a native encryption key yet." });
+    }
+    res.json({
+      public_key: rows[0].native_public_key,
+      online: rows[0].show_last_seen ? rows[0].online : null,
+      last_seen_at: rows[0].last_seen_at,
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/native/messages", requireUser, async (req, res, next) => {
+  const { messageId, recipientId, envelope } = req.body || {};
+  if (!validUserId(messageId) || !validUserId(recipientId) ||
+      recipientId === req.user.id || !validNativeEnvelope(envelope)) {
+    return res.status(400).json({ error: "A valid recipient and encrypted message envelope are required." });
+  }
+  if (!allowAttempt(nativeMessageAttempts, req.user.id, 60, 60 * 1000)) {
+    return res.status(429).json({ error: "Too many messages. Please wait before sending more." });
+  }
+  try {
+    const { rows: senders } = await pool.query(
+      "SELECT id FROM users WHERE id = $1 AND native_public_key IS NOT NULL",
+      [req.user.id],
+    );
+    if (!senders[0]) return res.status(409).json({ error: "Register this device's encryption key before sending messages." });
+    const { rows: recipients } = await pool.query(
+      "SELECT id FROM users WHERE id = $1 AND banned = FALSE AND native_public_key IS NOT NULL",
+      [recipientId],
+    );
+    if (!recipients[0]) return res.status(409).json({ error: "The recipient cannot receive native encrypted messages yet." });
+    const { rows: usage } = await pool.query(
+      `SELECT COALESCE(SUM(pg_column_size(encrypted_envelope)), 0)::bigint AS pending_bytes
+       FROM native_inbox
+       WHERE recipient_id = $1 AND encrypted_envelope IS NOT NULL AND expires_at > NOW()`,
+      [recipientId],
+    );
+    const envelopeSize = Buffer.byteLength(JSON.stringify(envelope));
+    if (Number(usage[0].pending_bytes) + envelopeSize > 32 * 1024 * 1024) {
+      return res.status(429).json({ error: "The recipient's offline inbox is full. Try again later." });
+    }
+    const { rows } = await pool.query(
+      `INSERT INTO native_inbox (id, sender_id, recipient_id, encrypted_envelope)
+       VALUES ($1, $2, $3, $4::jsonb)
+       ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id
+         WHERE native_inbox.sender_id = EXCLUDED.sender_id
+           AND native_inbox.recipient_id = EXCLUDED.recipient_id
+       RETURNING id, created_at,
+         CASE WHEN encrypted_envelope IS NULL THEN 'delivered' ELSE 'queued' END AS status`,
+      [messageId, req.user.id, recipientId, JSON.stringify(envelope)],
+    );
+    if (!rows[0]) return res.status(409).json({ error: "That message ID has already been used." });
+    res.status(202).json({
+      id: rows[0].id,
+      created_at: rows[0].created_at,
+      status: rows[0].status,
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/native/inbox", requireUser, async (req, res, next) => {
+  try {
+    await pool.query("DELETE FROM native_inbox WHERE expires_at <= NOW()");
+    const { rows } = await pool.query(
+      `SELECT id, sender_id, encrypted_envelope, created_at
+       FROM native_inbox
+       WHERE recipient_id = $1 AND encrypted_envelope IS NOT NULL AND expires_at > NOW()
+       ORDER BY created_at
+       LIMIT 100`,
+      [req.user.id],
+    );
+    res.json(rows);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/native/messages/:messageId/delivered", requireUser, async (req, res, next) => {
+  if (!validUserId(req.params.messageId)) return res.status(400).json({ error: "Invalid message ID." });
+  try {
+    const { rows } = await pool.query(
+      `UPDATE native_inbox
+       SET encrypted_envelope = NULL, delivered_at = COALESCE(delivered_at, NOW())
+       WHERE id = $1 AND recipient_id = $2
+       RETURNING id, sender_id, delivered_at`,
+      [req.params.messageId, req.user.id],
+    );
+    if (!rows[0]) return res.status(404).json({ error: "That pending message was not found." });
+    io.to(`user:${rows[0].sender_id}`).emit("native:receipt", {
+      message_id: rows[0].id,
+      status: "delivered",
+      at: rows[0].delivered_at,
+    });
+    res.json({ delivered: true });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/native/messages/:messageId/read", requireUser, async (req, res, next) => {
+  if (!validUserId(req.params.messageId)) return res.status(400).json({ error: "Invalid message ID." });
+  try {
+    const { rows } = await pool.query(
+      `UPDATE native_inbox
+       SET read_at = COALESCE(read_at, NOW())
+       WHERE id = $1 AND recipient_id = $2 AND delivered_at IS NOT NULL
+       RETURNING id, sender_id, read_at`,
+      [req.params.messageId, req.user.id],
+    );
+    if (!rows[0]) return res.status(404).json({ error: "That delivered message was not found." });
+    io.to(`user:${rows[0].sender_id}`).emit("native:receipt", {
+      message_id: rows[0].id,
+      status: "read",
+      at: rows[0].read_at,
+    });
+    res.json({ read: true });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/native/receipts", requireUser, async (req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT id AS message_id, recipient_id,
+              CASE WHEN read_at IS NOT NULL THEN 'read' ELSE 'delivered' END AS status,
+              COALESCE(read_at, delivered_at) AS at
+       FROM native_inbox
+       WHERE sender_id = $1 AND
+         ((delivered_at IS NOT NULL AND NOT sender_saw_delivery)
+           OR (read_at IS NOT NULL AND NOT sender_saw_read))
+       ORDER BY created_at`,
+      [req.user.id],
+    );
+    res.json(rows);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/native/receipts/ack", requireUser, async (req, res, next) => {
+  const messageIds = req.body?.messageIds;
+  if (!Array.isArray(messageIds) || messageIds.length > 100 ||
+      messageIds.some((id) => !validUserId(id))) {
+    return res.status(400).json({ error: "Provide up to 100 valid message IDs." });
+  }
+  try {
+    await pool.query(
+      `UPDATE native_inbox
+       SET sender_saw_delivery = TRUE,
+           sender_saw_read = CASE WHEN read_at IS NOT NULL THEN TRUE ELSE sender_saw_read END
+       WHERE sender_id = $1 AND id = ANY($2::uuid[])`,
+      [req.user.id, messageIds],
+    );
+    res.json({ acknowledged: messageIds.length });
   } catch (error) {
     next(error);
   }
@@ -766,7 +1012,9 @@ app.get("/api/users/search/:username", requireUser, async (req, res) => {
   const username = normalizeUsername(req.params.username);
   if (!username) return res.status(400).json({ error: "Enter a valid Noor Chat username." });
   const { rows } = await pool.query(
-    `SELECT id, username, nickname, profile_photo_type,
+    `SELECT id, username, nickname, profile_photo_type, show_last_seen,
+            last_seen_at > NOW() - INTERVAL '90 seconds' AS online,
+            CASE WHEN show_last_seen THEN last_seen_at ELSE NULL END AS last_seen_at,
             encode(profile_photo_data, 'base64') AS profile_photo_base64
      FROM users WHERE LOWER(username) = $1 AND banned = FALSE`,
     [username],
@@ -778,6 +1026,8 @@ app.get("/api/users/search/:username", requireUser, async (req, res) => {
     username: rows[0].username,
     nickname: rows[0].nickname,
     photo_url: mediaDataUrl(rows[0].profile_photo_type, rows[0].profile_photo_base64),
+    online: rows[0].show_last_seen ? rows[0].online : null,
+    last_seen_at: rows[0].last_seen_at,
     type: "user",
   });
 });
@@ -786,7 +1036,9 @@ app.get("/api/users/:id", requireUser, async (req, res, next) => {
   if (!validUserId(req.params.id)) return res.status(400).json({ error: "Enter a valid Noor Chat link or ID." });
   try {
     const { rows } = await pool.query(
-      `SELECT id, username, nickname, profile_photo_type,
+      `SELECT id, username, nickname, profile_photo_type, show_last_seen,
+              last_seen_at > NOW() - INTERVAL '90 seconds' AS online,
+              CASE WHEN show_last_seen THEN last_seen_at ELSE NULL END AS last_seen_at,
               encode(profile_photo_data, 'base64') AS profile_photo_base64
        FROM users WHERE id = $1 AND banned = FALSE`,
       [req.params.id],
@@ -797,6 +1049,8 @@ app.get("/api/users/:id", requireUser, async (req, res, next) => {
       username: rows[0].username,
       nickname: rows[0].nickname,
       photo_url: mediaDataUrl(rows[0].profile_photo_type, rows[0].profile_photo_base64),
+      online: rows[0].show_last_seen ? rows[0].online : null,
+      last_seen_at: rows[0].last_seen_at,
       type: "user",
     });
   } catch (error) {
@@ -807,21 +1061,40 @@ app.get("/api/users/:id", requireUser, async (req, res, next) => {
 app.get("/api/conversations", requireUser, async (req, res, next) => {
   try {
     const { rows } = await pool.query(
-      `SELECT u.id, u.nickname, u.profile_photo_type,
+      `WITH peers AS (
+         SELECT CASE WHEN sender_id = $1 THEN recipient_id ELSE sender_id END AS peer_id,
+                created_at
+         FROM messages
+         WHERE sender_id = $1 OR recipient_id = $1
+         UNION ALL
+         SELECT CASE WHEN sender_id = $1 THEN recipient_id ELSE sender_id END AS peer_id,
+                created_at
+         FROM native_inbox
+         WHERE (sender_id = $1 OR recipient_id = $1) AND expires_at > NOW()
+       ), latest AS (
+         SELECT peer_id, MAX(created_at) AS last_message_at
+         FROM peers
+         GROUP BY peer_id
+       )
+       SELECT u.id, u.username, u.nickname, u.profile_photo_type, u.show_last_seen,
               encode(u.profile_photo_data, 'base64') AS profile_photo_base64,
-              MAX(m.created_at) AS last_message_at
-       FROM messages m
-       JOIN users u ON u.id = CASE WHEN m.sender_id = $1 THEN m.recipient_id ELSE m.sender_id END
-       WHERE (m.sender_id = $1 OR m.recipient_id = $1) AND u.banned = FALSE
-       GROUP BY u.id, u.nickname, u.profile_photo_type, u.profile_photo_data
-       ORDER BY last_message_at DESC`,
+              u.last_seen_at > NOW() - INTERVAL '90 seconds' AS online,
+              CASE WHEN u.show_last_seen THEN u.last_seen_at ELSE NULL END AS last_seen_at,
+              latest.last_message_at
+       FROM latest
+       JOIN users u ON u.id = latest.peer_id
+       WHERE u.banned = FALSE
+       ORDER BY latest.last_message_at DESC`,
       [req.user.id],
     );
     res.json(rows.map((row) => ({
       id: row.id,
+      username: row.username,
       nickname: row.nickname,
       last_message_at: row.last_message_at,
       photo_url: mediaDataUrl(row.profile_photo_type, row.profile_photo_base64),
+      online: row.show_last_seen ? row.online : null,
+      last_seen_at: row.last_seen_at,
       type: "user",
     })));
   } catch (error) {
@@ -1301,6 +1574,12 @@ app.use((error, _req, res, _next) => {
 async function start() {
   const schema = await readFile(path.join(__dirname, "db/schema.sql"), "utf8");
   await pool.query(schema);
+  await pool.query("DELETE FROM native_inbox WHERE expires_at <= NOW()");
+  const inboxCleanup = setInterval(() => {
+    pool.query("DELETE FROM native_inbox WHERE expires_at <= NOW()")
+      .catch((error) => console.error("Could not expire native encrypted inbox entries:", error));
+  }, 60 * 60 * 1000);
+  inboxCleanup.unref();
   server.listen(port, () => {
     console.log(`Noor Chat is listening on port ${port}`);
   });

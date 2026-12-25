@@ -6,6 +6,8 @@ import {
   validGroupName,
   validPassword,
   validMessage,
+  validNativeEnvelope,
+  validNativePublicKey,
   validNickname,
   validReport,
   validUserId,
@@ -62,4 +64,27 @@ test("passwords require 12–128 characters and letters plus numbers", () => {
 test("recovery email validation normalizes valid email addresses", () => {
   assert.equal(normalizeEmail("  Noor@Example.com "), "noor@example.com");
   assert.equal(normalizeEmail("invalid"), null);
+});
+
+test("native encrypted envelope validation rejects plaintext and malformed fields", () => {
+  const envelope = {
+    version: 1,
+    algorithm: "RSA-OAEP-256+A256GCM",
+    key: "A".repeat(342),
+    iv: "A".repeat(16),
+    ciphertext: "A".repeat(24),
+    sender_signature: "A".repeat(342),
+  };
+  assert.equal(validNativeEnvelope(envelope), true);
+  assert.equal(validNativeEnvelope({ ...envelope, algorithm: "plaintext" }), false);
+  assert.equal(validNativeEnvelope({ ...envelope, iv: "short" }), false);
+  assert.equal(validNativeEnvelope({ ...envelope, ciphertext: "contains spaces " }), false);
+  assert.equal(validNativeEnvelope("message text"), false);
+});
+
+test("native public key validation enforces bounded base64 data", () => {
+  assert.equal(validNativePublicKey("A".repeat(392)), true);
+  assert.equal(validNativePublicKey("short"), false);
+  assert.equal(validNativePublicKey("A".repeat(300) + "!"), false);
+  assert.equal(validNativePublicKey("A".repeat(4097)), false);
 });

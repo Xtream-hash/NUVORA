@@ -54,3 +54,25 @@ export function validReport(value) {
 export function validUserId(value) {
   return typeof value === "string" && UUID_PATTERN.test(value);
 }
+
+export function validNativeEnvelope(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      value.version !== 1 || value.algorithm !== "RSA-OAEP-256+A256GCM") {
+    return false;
+  }
+  return typeof value.key === "string" && value.key.length >= 256 && value.key.length <= 1024 &&
+    /^[A-Za-z0-9+/]+={0,2}$/.test(value.key) &&
+    typeof value.iv === "string" && value.iv.length === 16 &&
+    /^[A-Za-z0-9+/]{16}$/.test(value.iv) &&
+    typeof value.ciphertext === "string" && value.ciphertext.length >= 24 &&
+    value.ciphertext.length <= 14_000_000 &&
+    /^[A-Za-z0-9+/]+={0,2}$/.test(value.ciphertext) &&
+    typeof value.sender_signature === "string" &&
+    value.sender_signature.length >= 300 && value.sender_signature.length <= 1024 &&
+    /^[A-Za-z0-9+/]+={0,2}$/.test(value.sender_signature);
+}
+
+export function validNativePublicKey(value) {
+  return typeof value === "string" && value.length >= 300 && value.length <= 4096 &&
+    /^[A-Za-z0-9+/]+={0,2}$/.test(value);
+}

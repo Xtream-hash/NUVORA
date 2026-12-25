@@ -18,6 +18,8 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS guidelines_accepted_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_photo_type VARCHAR(40);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_photo_data BYTEA;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS show_last_seen BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS native_public_key TEXT;
 UPDATE users SET username = 'member' || LEFT(REPLACE(id::text, '-', ''), 25) || '7'
   WHERE username IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS users_username_unique_idx ON users (LOWER(username));
@@ -115,6 +117,20 @@ CREATE TABLE IF NOT EXISTS reports (
   replied_at TIMESTAMPTZ
 );
 
+CREATE TABLE IF NOT EXISTS native_inbox (
+  id UUID PRIMARY KEY,
+  sender_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  recipient_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  encrypted_envelope JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  delivered_at TIMESTAMPTZ,
+  read_at TIMESTAMPTZ,
+  sender_saw_delivery BOOLEAN NOT NULL DEFAULT FALSE,
+  sender_saw_read BOOLEAN NOT NULL DEFAULT FALSE,
+  expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '7 days'),
+  CHECK (sender_id <> recipient_id)
+);
+
 CREATE INDEX IF NOT EXISTS messages_sender_recipient_created_idx
   ON messages (sender_id, recipient_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS messages_recipient_sender_created_idx
@@ -127,3 +143,9 @@ CREATE INDEX IF NOT EXISTS notifications_user_unread_idx ON notifications (user_
 CREATE INDEX IF NOT EXISTS reports_status_created_idx ON reports (status, created_at DESC);
 CREATE INDEX IF NOT EXISTS password_reset_requests_status_created_idx
   ON password_reset_requests (status, created_at DESC);
+CREATE INDEX IF NOT EXISTS native_inbox_recipient_created_idx
+  ON native_inbox (recipient_id, created_at)
+  WHERE encrypted_envelope IS NOT NULL;
+CREATE INDEX IF NOT EXISTS native_inbox_sender_receipts_idx
+  ON native_inbox (sender_id, created_at)
+  WHERE delivered_at IS NOT NULL OR read_at IS NOT NULL;

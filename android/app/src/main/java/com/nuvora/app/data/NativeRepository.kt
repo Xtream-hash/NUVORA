@@ -20,6 +20,7 @@ data class NativeGroupMember(
     val publicKey: String?,
     val encryptionFingerprint: String?,
     val verified: Boolean,
+    val role: String? = null,
 )
 
 data class LocalMessage(
@@ -294,7 +295,7 @@ class NativeRepository(
                     direction = "incoming",
                     status = "delivered",
                     envelopeJson = null,
-                    conversationType = if (pending.conversationId == null) "direct" else "group",
+                    conversationType = pending.conversationType,
                 ),
             )
             api.markDelivered(authorization, pending.id)
@@ -322,13 +323,17 @@ class NativeRepository(
 
     suspend fun retryOutbox() {
         for (message in dao.queuedMessages(account.id)) {
-            if (message.conversationType == "group") {
+            if (message.conversationType == "group" || message.conversationType == "channel") {
                 val queued = try {
                     gson.fromJson(message.envelopeJson, GroupQueuedMessage::class.java)
                 } catch (_: Exception) {
                     error("A queued group message could not be read from the local cache.")
                 }
-                val members = groupMembers(message.conversationId)
+                val members = if (message.conversationType == "channel") {
+                    channelMembers(message.conversationId)
+                } else {
+                    groupMembers(message.conversationId)
+                }
                 val currentRecipients = members.filterNot { it.id == account.id }
                 if (currentRecipients.size != queued.envelopes.size ||
                     currentRecipients.any { member ->
@@ -337,7 +342,11 @@ class NativeRepository(
                     continue
                 }
                 try {
-                    api.sendEncryptedGroupMessage(authorization, message.conversationId, queued)
+                    if (message.conversationType == "channel") {
+                        api.sendEncryptedChannelMessage(authorization, message.conversationId, queued)
+                    } else {
+                        api.sendEncryptedGroupMessage(authorization, message.conversationId, queued)
+                    }
                     dao.updateStatus(account.id, message.id, "sent")
                 } catch (error: HttpException) {
                     if (error.code() !in 500..599 && error.code() != 409) throw error
@@ -382,6 +391,114 @@ class NativeRepository(
         api.updatePrivacySettings(authorization, PrivacySettingsUpdate(showLastSeen))
 
     suspend fun groups(): List<GroupChat> = api.groups(authorization)
+
+    suspend fun channels(): List<ChannelChat> = api.channels(authorization)
+
+    suspend fun searchChannels(query: String): List<ChannelSearchResponse> =
+        api.searchChannels(authorization, query)
+
+    suspend fun createChannel(
+        name: String,
+        description: String,
+        isPublic: Boolean,
+        memberIds: List<String>,
+    ): ChannelChat = api.createChannel(
+        authorization,
+        ChannelCreateRequest(name, description, isPublic, memberIds),
+    )
+
+    suspend fun subscribeChannel(channelId: String): ChannelChat =
+        api.subscribeChannel(authorization, channelId)
+
+    suspend fun inviteToChannel(channelId: String, userIds: List<String>) {
+        api.inviteToChannel(authorization, channelId, ChannelInvitations(userIds))
+    }
+
+    suspend fun channelMembers(channelId: String): List<NativeGroupMember> =
+        api.channelMembers(authorization, channelId).map { profile ->
+            val contact = loadContact(profile.id)
+            val fingerprint = contact.publicKey?.let(crypto::fingerprint)
+            NativeGroupMember(
+                id = profile.id,
+                username = profile.username,
+                nickname = profile.nickname,
+                photoUrl = profile.photoUrl,
+                online = profile.online,
+                lastSeenAt = profile.lastSeenAt,
+                publicKey = contact.publicKey,
+                encryptionFingerprint = fingerprint,
+                verified = profile.id == account.id ||
+                    (fingerprint != null && contact.trustedPublicKeyFingerprint == fingerprint),
+                role = profile.role,
+            )
+        }
+
+    suspend fun sendChannelMessage(
+        channelId: String,
+        text: String,
+        members: List<NativeGroupMember>,
+        canPublish: Boolean,
+    ): String {
+        require(canPublish) { "Only channel owners and administrators can publish." }
+        val trimmed = text.trim()
+        require(trimmed.isNotEmpty() && trimmed.length <= 2000) {
+            "Posts must contain 1–2,000 characters."
+        }
+        require(members.any { it.id == account.id && it.verified }) {
+            "Your device's native key is not ready for channel posting."
+        }
+        return sendBroadcast(channelId, trimmed, members, "channel")
+    }
+
+    private suspend fun sendBroadcast(
+        conversationId: String,
+        trimmed: String,
+        members: List<NativeGroupMember>,
+        type: String,
+    ): String {
+        val recipients = members.filterNot { it.id == account.id }
+        require(recipients.isNotEmpty()) { "This conversation has no other members." }
+        val messageId = UUID.randomUUID().toString()
+        val envelopes = recipients.map { member ->
+            val publicKey = member.publicKey
+                ?: error("@${member.username} has not registered a native encryption key.")
+            require(member.verified) {
+                "Compare and verify @${member.username}'s safety code before publishing."
+            }
+            GroupRecipientEnvelope(
+                recipientId = member.id,
+                envelope = crypto.encryptFor(publicKey, messageId, member.id, trimmed, conversationId),
+            )
+        }
+        val queued = GroupQueuedMessage(messageId, envelopes)
+        dao.saveMessage(
+            NativeMessageEntity(
+                id = messageId,
+                accountId = account.id,
+                conversationId = conversationId,
+                senderId = account.id,
+                bodyCiphertext = crypto.protectLocal(trimmed),
+                createdAt = System.currentTimeMillis(),
+                direction = "outgoing",
+                status = "queued",
+                envelopeJson = gson.toJson(queued),
+                conversationType = type,
+            ),
+        )
+        return try {
+            if (type == "channel") {
+                api.sendEncryptedChannelMessage(authorization, conversationId, queued)
+            } else {
+                api.sendEncryptedGroupMessage(authorization, conversationId, queued)
+            }
+            dao.updateStatus(account.id, messageId, "sent")
+            if (type == "channel") "Encrypted channel post sent. Delivery is pending."
+            else "Encrypted group message sent. Delivery is pending."
+        } catch (error: Exception) {
+            if (error is HttpException && error.code() !in 500..599) throw error
+            "Saved on this device. It will retry when the connection returns."
+        }
+    }
 
     suspend fun groupMembers(groupId: String): List<NativeGroupMember> =
         api.groupMembers(authorization, groupId).map { profile ->

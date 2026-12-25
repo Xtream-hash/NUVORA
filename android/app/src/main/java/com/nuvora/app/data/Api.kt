@@ -56,6 +56,7 @@ data class UserProfile(
     @SerializedName("last_seen_at") val lastSeenAt: String? = null,
     val encryptionFingerprint: String? = null,
     @SerializedName("native_key_registered") val nativeKeyRegistered: Boolean = false,
+    val role: String? = null,
 )
 
 data class Conversation(
@@ -90,6 +91,7 @@ data class InboxItem(
     @SerializedName("encrypted_envelope") val envelope: NativeEnvelope,
     @SerializedName("created_at") val createdAt: String,
     @SerializedName("conversation_id") val conversationId: String? = null,
+    @SerializedName("conversation_type") val conversationType: String = "direct",
 )
 
 data class GroupRecipientEnvelope(val recipientId: String, val envelope: NativeEnvelope)
@@ -141,6 +143,34 @@ data class GroupSearchResponse(
     @SerializedName("is_member") val isMember: Boolean = false,
     @SerializedName("photo_url") val photoUrl: String? = null,
 )
+
+data class ChannelChat(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    @SerializedName("is_public") val isPublic: Boolean,
+    @SerializedName("owner_id") val ownerId: String,
+    val role: String,
+    @SerializedName("subscriber_count") val subscriberCount: Int = 0,
+)
+
+data class ChannelSearchResponse(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    @SerializedName("owner_id") val ownerId: String,
+    @SerializedName("subscriber_count") val subscriberCount: Int = 0,
+    @SerializedName("is_subscribed") val isSubscribed: Boolean = false,
+)
+
+data class ChannelCreateRequest(
+    val name: String,
+    val description: String,
+    val isPublic: Boolean,
+    val memberIds: List<String> = emptyList(),
+)
+
+data class ChannelInvitations(val userIds: List<String>)
 
 data class NotificationItem(
     val id: String,
@@ -216,6 +246,13 @@ interface MessagingApi {
         @Body message: GroupQueuedMessage,
     ): Map<String, String>
 
+    @POST("api/native/channels/{channelId}/messages")
+    suspend fun sendEncryptedChannelMessage(
+        @Header("Authorization") authorization: String,
+        @Path("channelId") channelId: String,
+        @Body message: GroupQueuedMessage,
+    ): Map<String, String>
+
     @GET("api/native/inbox")
     suspend fun inbox(@Header("Authorization") authorization: String): List<InboxItem>
 
@@ -278,6 +315,40 @@ interface MessagingApi {
         @Header("Authorization") authorization: String,
         @Body request: GroupCreateRequest,
     ): GroupChat
+
+    @GET("api/channels")
+    suspend fun channels(@Header("Authorization") authorization: String): List<ChannelChat>
+
+    @GET("api/channels/search")
+    suspend fun searchChannels(
+        @Header("Authorization") authorization: String,
+        @Query("name") name: String,
+    ): List<ChannelSearchResponse>
+
+    @POST("api/channels")
+    suspend fun createChannel(
+        @Header("Authorization") authorization: String,
+        @Body request: ChannelCreateRequest,
+    ): ChannelChat
+
+    @POST("api/channels/{channelId}/subscribe")
+    suspend fun subscribeChannel(
+        @Header("Authorization") authorization: String,
+        @Path("channelId") channelId: String,
+    ): ChannelChat
+
+    @POST("api/channels/{channelId}/invitations")
+    suspend fun inviteToChannel(
+        @Header("Authorization") authorization: String,
+        @Path("channelId") channelId: String,
+        @Body invitations: ChannelInvitations,
+    ): Map<String, Int>
+
+    @GET("api/channels/{channelId}/members")
+    suspend fun channelMembers(
+        @Header("Authorization") authorization: String,
+        @Path("channelId") channelId: String,
+    ): List<UserProfile>
 
     @GET("api/notifications")
     suspend fun notifications(@Header("Authorization") authorization: String): List<NotificationItem>

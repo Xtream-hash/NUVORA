@@ -144,7 +144,10 @@ data class AppState(
     val contacts: List<UserProfile> = emptyList(),
     val messages: List<LocalMessage> = emptyList(),
     val groups: List<GroupChat> = emptyList(),
+    val channels: List<ChannelChat> = emptyList(),
+    val discoveredChannels: List<ChannelSearchResponse> = emptyList(),
     val activeGroup: GroupChat? = null,
+    val activeChannel: ChannelChat? = null,
     val groupParticipants: List<NativeGroupMember> = emptyList(),
     val discoveredGroups: List<GroupSearchResponse> = emptyList(),
     val notifications: List<NotificationItem> = emptyList(),
@@ -287,6 +290,35 @@ class AccountViewModel(private val context: Context) : ViewModel() {
         repo.markConversationRead(groupId)
     }
 
+    fun openChannel(channelId: String) = perform {
+        val repo = requireRepository()
+        val channel = repo.channels().firstOrNull { it.id == channelId }
+            ?: error("You are no longer subscribed to this channel.")
+        val members = repo.channelMembers(channelId)
+        mutableState.value = mutableState.value.copy(
+            activeGroup = GroupChat(
+                id = channel.id,
+                name = channel.name,
+                ownerId = channel.ownerId,
+                memberCount = channel.subscriberCount,
+            ),
+            activeChannel = channel,
+            groupParticipants = members,
+            contact = null,
+            contactKeyVerified = false,
+            messages = emptyList(),
+            error = null,
+        )
+        activeConversation = channelId
+        messageObserver?.cancel()
+        messageObserver = viewModelScope.launch {
+            repo.observeMessages(channelId).collect { messages ->
+                mutableState.value = mutableState.value.copy(messages = messages)
+            }
+        }
+        repo.markConversationRead(channelId)
+    }
+
     fun closeConversation() {
         activeConversation = null
         messageObserver?.cancel()
@@ -294,6 +326,7 @@ class AccountViewModel(private val context: Context) : ViewModel() {
             contact = null,
             contactKeyVerified = false,
             activeGroup = null,
+            activeChannel = null,
             groupParticipants = emptyList(),
             messages = emptyList(),
         )
@@ -313,6 +346,63 @@ class AccountViewModel(private val context: Context) : ViewModel() {
         )
         mutableState.value = mutableState.value.copy(notice = notice, error = null)
         syncOnce()
+    }
+
+    fun sendChannelMessage(channelId: String, text: String) = perform {
+        val current = mutableState.value
+        val channel = current.activeChannel
+            ?: error("Open a subscribed channel before publishing.")
+        val notice = requireRepository().sendChannelMessage(
+            channelId,
+            text,
+            current.groupParticipants,
+            channel.role == "owner" || channel.role == "admin",
+        )
+        mutableState.value = mutableState.value.copy(notice = notice, error = null)
+        syncOnce()
+    }
+
+    fun loadChannels() = perform {
+        mutableState.value = mutableState.value.copy(channels = requireRepository().channels())
+    }
+
+    fun searchChannels(query: String) = perform {
+        if (query.trim().length < 2) {
+            mutableState.value = mutableState.value.copy(discoveredChannels = emptyList())
+        } else {
+            mutableState.value = mutableState.value.copy(
+                discoveredChannels = requireRepository().searchChannels(query.trim()),
+            )
+        }
+    }
+
+    fun subscribeChannel(channelId: String) = perform {
+        requireRepository().subscribeChannel(channelId)
+        mutableState.value = mutableState.value.copy(
+            channels = requireRepository().channels(),
+            discoveredChannels = mutableState.value.discoveredChannels.map { channel ->
+                if (channel.id == channelId) channel.copy(isSubscribed = true) else channel
+            },
+            notice = "Channel subscription added.",
+        )
+    }
+
+    fun startChannelCreation() {
+        mutableState.value = mutableState.value.copy(selectedMembers = emptyList(), notice = null, error = null)
+    }
+
+    fun createChannel(name: String, description: String, isPublic: Boolean) = perform {
+        val selected = mutableState.value.selectedMembers.map { it.id }.distinct()
+        require(isPublic || selected.isNotEmpty()) {
+            "Choose at least one member when creating a private channel."
+        }
+        val channel = requireRepository().createChannel(name, description, isPublic, selected)
+        mutableState.value = mutableState.value.copy(
+            channels = requireRepository().channels(),
+            selectedMembers = emptyList(),
+            notice = "Channel created.",
+            error = null,
+        )
     }
 
     fun trustGroupMember(userId: String) = perform {
@@ -387,6 +477,9 @@ class AccountViewModel(private val context: Context) : ViewModel() {
 
     fun addGroupMember(username: String) = perform {
         val user = requireRepository().searchUser(username)
+        require(user.encryptionFingerprint != null) {
+            "@${user.username} must sign in to NUVORA Android and register an encryption key before joining this encrypted conversation."
+        }
         val existing = mutableState.value.selectedMembers
         if (existing.none { it.id == user.id }) {
             mutableState.value = mutableState.value.copy(selectedMembers = existing + user)
@@ -736,7 +829,9 @@ private fun NuvoraApp(viewModel: AccountViewModel) {
                     nav.navigate("chat/$id")
                 },
                 onOpenGroup = { id -> nav.navigate("group/$id") },
+                onOpenChannel = { id -> nav.navigate("channel/$id") },
                 onCreateGroup = { nav.navigate("create-group") },
+                onCreateChannel = { nav.navigate("create-channel") },
                 onProfile = { nav.navigate("profile") },
                 onNotifications = { viewModel.loadNotifications(); nav.navigate("notifications") },
             )
@@ -774,6 +869,22 @@ private fun NuvoraApp(viewModel: AccountViewModel) {
                 onTrustMember = viewModel::trustGroupMember,
             )
         }
+        composable(
+            "channel/{channelId}",
+            arguments = listOf(navArgument("channelId") { type = NavType.StringType }),
+        ) { entry ->
+            val channelId = entry.arguments?.getString("channelId").orEmpty()
+            LaunchedEffect(channelId) { viewModel.openChannel(channelId) }
+            GroupConversationScreen(
+                state = state,
+                onBack = {
+                    viewModel.closeConversation()
+                    nav.popBackStack()
+                },
+                onSend = { text -> viewModel.sendChannelMessage(channelId, text) },
+                onTrustMember = viewModel::trustGroupMember,
+            )
+        }
         composable("create-group") {
             LaunchedEffect(state.notice) {
                 if (state.notice == "Group created.") {
@@ -788,6 +899,21 @@ private fun NuvoraApp(viewModel: AccountViewModel) {
                 onAddMember = viewModel::addGroupMember,
                 onRemoveMember = viewModel::removeGroupMember,
                 onCreate = viewModel::createGroup,
+                onBack = { nav.popBackStack() },
+            )
+        }
+        composable("create-channel") {
+            LaunchedEffect(state.notice) {
+                if (state.notice == "Channel created.") {
+                    viewModel.clearNotice()
+                    nav.popBackStack()
+                }
+            }
+            CreateChannelScreen(
+                state = state,
+                onAddMember = viewModel::addGroupMember,
+                onRemoveMember = viewModel::removeGroupMember,
+                onCreate = viewModel::createChannel,
                 onBack = { nav.popBackStack() },
             )
         }
@@ -1011,7 +1137,9 @@ private fun HomeHub(
     viewModel: AccountViewModel,
     onOpenChat: (String, String) -> Unit,
     onOpenGroup: (String) -> Unit,
+    onOpenChannel: (String) -> Unit,
     onCreateGroup: () -> Unit,
+    onCreateChannel: () -> Unit,
     onProfile: () -> Unit,
     onNotifications: () -> Unit,
 ) {
@@ -1019,6 +1147,7 @@ private fun HomeHub(
     LaunchedEffect(tab) {
         when (tab) {
             "Groups" -> viewModel.loadGroups()
+            "Channels" -> viewModel.loadChannels()
             "Settings" -> viewModel.loadPrivacy()
         }
     }
@@ -1048,10 +1177,11 @@ private fun HomeHub(
                         onOpen = { user -> onOpenChat(user.id, user.nickname) },
                     )
                     "Groups" -> GroupsPage(state, viewModel, onCreateGroup, onOpenGroup)
-                    "Channels" -> UnsupportedPage(
-                        title = "Channels",
-                        subtitle = "The connected Render backend does not currently expose channel APIs. No mock channels are shown.",
-                        icon = "◉",
+                    "Channels" -> ChannelsPage(
+                        state = state,
+                        viewModel = viewModel,
+                        onCreate = { viewModel.startChannelCreation(); onCreateChannel() },
+                        onOpenChannel = onOpenChannel,
                     )
                     "Calls" -> UnsupportedPage(
                         title = "Voice & video calls",
@@ -1214,6 +1344,173 @@ private fun GroupsPage(
             Text("Create a group or search for a community.", color = SecondaryText, fontSize = 13.sp)
         }
         Feedback(state)
+    }
+}
+
+@Composable
+private fun ChannelsPage(
+    state: AppState,
+    viewModel: AccountViewModel,
+    onCreate: () -> Unit,
+    onOpenChannel: (String) -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Channels",
+                color = IceWhite,
+                fontSize = 27.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onCreate) { Text("+ Create", color = ElectricBlue) }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            NuvoraField(query, { query = it }, "Discover public channels", leading = "⌕", modifier = Modifier.weight(1f))
+            TextButton(onClick = { viewModel.searchChannels(query) }) { Text("Search", color = ElectricBlue) }
+        }
+        Text("Your channels", color = IceWhite, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp))
+        if (state.channels.isEmpty()) {
+            Text("Create a channel, subscribe to a public channel, or accept a private invitation.", color = SecondaryText, fontSize = 12.sp)
+        }
+        LazyColumn(
+            Modifier.weight(1f),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 6.dp),
+        ) {
+            items(state.channels, key = { it.id }) { channel ->
+                ChannelRow(
+                    name = channel.name,
+                    description = channel.description,
+                    subscribers = channel.subscriberCount,
+                    isPrivate = !channel.isPublic,
+                    role = channel.role,
+                    action = "Open",
+                ) { onOpenChannel(channel.id) }
+            }
+            if (state.discoveredChannels.isNotEmpty()) {
+                item {
+                    Text("Discover", color = IceWhite, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(vertical = 8.dp))
+                }
+            }
+            items(state.discoveredChannels, key = { "discover-${it.id}" }) { channel ->
+                ChannelRow(
+                    name = channel.name,
+                    description = channel.description,
+                    subscribers = channel.subscriberCount,
+                    isPrivate = false,
+                    role = null,
+                    action = if (channel.isSubscribed) "Open" else "Subscribe",
+                ) {
+                    if (channel.isSubscribed) onOpenChannel(channel.id)
+                    else viewModel.subscribeChannel(channel.id)
+                }
+            }
+        }
+        Feedback(state)
+    }
+}
+
+@Composable
+private fun ChannelRow(
+    name: String,
+    description: String,
+    subscribers: Int,
+    isPrivate: Boolean,
+    role: String?,
+    action: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Avatar(name, size = 46.dp)
+        Spacer(Modifier.width(11.dp))
+        Column(Modifier.weight(1f)) {
+            Text(name, color = IceWhite, fontWeight = FontWeight.SemiBold)
+            Text(
+                description.ifBlank { if (isPrivate) "Private channel" else "Public channel" },
+                color = SecondaryText,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text("$subscribers subscribers${role?.let { " · $it" }.orEmpty()}", color = SecondaryText, fontSize = 10.sp)
+        }
+        Text(action, color = if (action == "Open") OnlineGreen else ElectricBlue, fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun CreateChannelScreen(
+    state: AppState,
+    onAddMember: (String) -> Unit,
+    onRemoveMember: (String) -> Unit,
+    onCreate: (String, String, Boolean) -> Unit,
+    onBack: () -> Unit,
+) {
+    var name by remember { mutableStateOf("") }
+    var description by remember { mutableStateOf("") }
+    var username by remember { mutableStateOf("") }
+    var isPublic by remember { mutableStateOf(true) }
+    PageBackground {
+        Column(
+            Modifier.fillMaxSize().padding(horizontal = 18.dp, vertical = 12.dp),
+        ) {
+            BackHeader("Create channel", onBack)
+            Spacer(Modifier.height(12.dp))
+            GlassCard {
+                NuvoraField(name, { if (it.length <= 48) name = it }, "Channel name")
+                Spacer(Modifier.height(10.dp))
+                NuvoraField(
+                    description,
+                    { if (it.length <= 500) description = it },
+                    "Description",
+                    singleLine = false,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Public channel", color = IceWhite, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            if (isPublic) "Anyone can discover and subscribe."
+                            else "Only invited members can access this channel.",
+                            color = SecondaryText,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    Switch(checked = isPublic, onCheckedChange = { isPublic = it })
+                }
+                if (!isPublic) {
+                    Text("Invite members", color = IceWhite, fontWeight = FontWeight.SemiBold)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        NuvoraField(
+                            username,
+                            { username = it },
+                            "Member username",
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = { onAddMember(username); username = "" },
+                            enabled = !state.busy && username.isNotBlank(),
+                        ) { Text("Add", color = ElectricBlue) }
+                    }
+                    state.selectedMembers.forEach { member ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("@${member.username}", color = IceWhite, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { onRemoveMember(member.id) }) {
+                                Text("Remove", color = ErrorRed)
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                PrimaryButton("Create channel", state.busy || name.trim().length < 2) {
+                    onCreate(name, description, isPublic)
+                }
+            }
+            Feedback(state)
+        }
     }
 }
 
@@ -1410,7 +1707,9 @@ private fun GroupConversationScreen(
     var text by remember { mutableStateOf("") }
     val currentUserId = state.session?.id
     val recipients = state.groupParticipants.filterNot { it.id == currentUserId }
-    val canSend = recipients.isNotEmpty() && recipients.all { it.verified && it.publicKey != null }
+    val channel = state.activeChannel
+    val canSend = recipients.isNotEmpty() && recipients.all { it.verified && it.publicKey != null } &&
+        (channel == null || channel.role == "owner" || channel.role == "admin")
     PageBackground {
         Column(
             Modifier.fillMaxSize()
@@ -1426,7 +1725,15 @@ private fun GroupConversationScreen(
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text(state.activeGroup?.name ?: "Group conversation", color = IceWhite, fontWeight = FontWeight.SemiBold)
-                    Text("${state.activeGroup?.memberCount ?: state.groupParticipants.size} members · encrypted text", color = SecondaryText, fontSize = 11.sp)
+                    Text(
+                        if (channel == null) {
+                            "${state.activeGroup?.memberCount ?: state.groupParticipants.size} members · encrypted text"
+                        } else {
+                            "${channel.subscriberCount} subscribers · ${if (channel.isPublic) "public" else "private"} channel"
+                        },
+                        color = SecondaryText,
+                        fontSize = 11.sp,
+                    )
                 }
             }
             HorizontalDivider(color = Color(0xFF1D2A4E))
@@ -1477,7 +1784,15 @@ private fun GroupConversationScreen(
             }
             if (state.messages.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Text("Encrypted group messages appear here after members verify one another.", color = SecondaryText, fontSize = 12.sp)
+                    Text(
+                        if (channel == null) {
+                            "Encrypted group messages appear here after members verify one another."
+                        } else {
+                            "Encrypted channel posts from verified subscribers appear here."
+                        },
+                        color = SecondaryText,
+                        fontSize = 12.sp,
+                    )
                 }
             } else {
                 LazyColumn(
@@ -1501,7 +1816,12 @@ private fun GroupConversationScreen(
                     modifier = Modifier.weight(1f),
                     placeholder = {
                         Text(
-                            if (canSend) "Message the group…" else "Verify every member to send",
+                            when {
+                                channel != null && channel.role !in setOf("owner", "admin") -> "Subscribers cannot publish"
+                                canSend && channel != null -> "Publish encrypted update…"
+                                canSend -> "Message the group…"
+                                else -> "Verify every member to send"
+                            },
                             color = SecondaryText,
                         )
                     },
@@ -1942,14 +2262,17 @@ private fun NuvoraField(
     password: Boolean = false,
     keyboardType: KeyboardType = if (password) KeyboardType.Password else KeyboardType.Text,
     leading: String? = null,
+    modifier: Modifier = Modifier,
+    singleLine: Boolean = true,
 ) {
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
         label = { Text(label) },
         leadingIcon = leading?.let { { Text(it, color = SecondaryText) } },
-        modifier = Modifier.fillMaxWidth(),
-        singleLine = true,
+        modifier = modifier.fillMaxWidth(),
+        singleLine = singleLine,
+        maxLines = if (singleLine) 1 else 5,
         visualTransformation = if (password) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
         keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
         shape = RoundedCornerShape(14.dp),

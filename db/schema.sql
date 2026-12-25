@@ -40,6 +40,23 @@ CREATE TABLE IF NOT EXISTS group_members (
   PRIMARY KEY (group_id, user_id)
 );
 
+CREATE TABLE IF NOT EXISTS channels (
+  id UUID PRIMARY KEY,
+  name VARCHAR(48) NOT NULL,
+  description VARCHAR(500) NOT NULL DEFAULT '',
+  is_public BOOLEAN NOT NULL DEFAULT TRUE,
+  owner_id UUID NOT NULL REFERENCES users(id),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS channel_subscriptions (
+  channel_id UUID NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role VARCHAR(12) NOT NULL DEFAULT 'subscriber' CHECK (role IN ('owner', 'admin', 'subscriber')),
+  joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (channel_id, user_id)
+);
+
 CREATE TABLE IF NOT EXISTS group_messages (
   id UUID PRIMARY KEY,
   group_id UUID NOT NULL REFERENCES chat_groups(id) ON DELETE CASCADE,
@@ -151,6 +168,8 @@ CREATE INDEX IF NOT EXISTS messages_recipient_sender_created_idx
   ON messages (recipient_id, sender_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS users_last_seen_idx ON users (last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS group_members_user_idx ON group_members (user_id, joined_at DESC);
+CREATE INDEX IF NOT EXISTS channel_subscriptions_user_idx ON channel_subscriptions (user_id, joined_at DESC);
+CREATE INDEX IF NOT EXISTS channels_public_name_idx ON channels (LOWER(name)) WHERE is_public = TRUE;
 CREATE INDEX IF NOT EXISTS group_messages_group_created_idx ON group_messages (group_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS notifications_user_unread_idx ON notifications (user_id, created_at DESC)
   WHERE read_at IS NULL;

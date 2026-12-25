@@ -746,11 +746,104 @@ app.post("/api/native/groups/:groupId/messages", requireUser, async (req, res, n
   }
 });
 
+app.post("/api/native/channels/:channelId/messages", requireUser, async (req, res, next) => {
+  const { channelId } = req.params;
+  const { messageId, envelopes } = req.body || {};
+  if (!validUserId(channelId) || !validUserId(messageId) ||
+      !validNativeGroupEnvelopes(channelId, envelopes) ||
+      envelopes.some(({ envelope }) => Buffer.byteLength(JSON.stringify(envelope)) > 64 * 1024)) {
+    return res.status(400).json({ error: "A valid channel and recipient-specific encrypted envelopes are required." });
+  }
+  if (!allowAttempt(nativeMessageAttempts, req.user.id, 60, 60 * 1000)) {
+    return res.status(429).json({ error: "Too many messages. Please wait before sending more." });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows: channelRows } = await client.query(
+      `SELECT c.id, c.owner_id, cs.role
+       FROM channels c
+       LEFT JOIN channel_subscriptions cs ON cs.channel_id = c.id AND cs.user_id = $2
+       WHERE c.id = $1
+       FOR SHARE OF c`,
+      [channelId, req.user.id],
+    );
+    const channel = channelRows[0];
+    if (!channel) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "That channel was not found." });
+    }
+    if (channel.role !== "owner" && channel.role !== "admin") {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ error: "Only channel administrators can publish." });
+    }
+    const { rows: members } = await client.query(
+      `SELECT cs.user_id, u.native_public_key
+       FROM channel_subscriptions cs
+       JOIN users u ON u.id = cs.user_id AND u.banned = FALSE
+       WHERE cs.channel_id = $1
+       FOR SHARE OF cs, u`,
+      [channelId],
+    );
+    const recipients = members.filter(({ user_id }) => user_id !== req.user.id);
+    if (recipients.length < 1 || recipients.length !== envelopes.length) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "Refresh channel subscribers and retry the post." });
+    }
+    const envelopeByRecipient = new Map(envelopes.map((entry) => [entry.recipientId, entry.envelope]));
+    if (recipients.some(({ user_id, native_public_key }) =>
+      !native_public_key || !envelopeByRecipient.has(user_id))) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "Every subscriber needs a registered native encryption key." });
+    }
+    const recipientIds = recipients.map(({ user_id }) => user_id);
+    const { rows: usage } = await client.query(
+      `SELECT recipient_id, COALESCE(SUM(pg_column_size(encrypted_envelope)), 0)::bigint AS pending_bytes
+       FROM native_inbox
+       WHERE recipient_id = ANY($1::uuid[]) AND encrypted_envelope IS NOT NULL AND expires_at > NOW()
+       GROUP BY recipient_id`,
+      [recipientIds],
+    );
+    const pendingByRecipient = new Map(usage.map((row) => [row.recipient_id, Number(row.pending_bytes)]));
+    for (const recipientId of recipientIds) {
+      const envelope = envelopeByRecipient.get(recipientId);
+      if ((pendingByRecipient.get(recipientId) || 0) + Buffer.byteLength(JSON.stringify(envelope)) > 32 * 1024 * 1024) {
+        await client.query("ROLLBACK");
+        return res.status(429).json({ error: "A subscriber's offline inbox is full. Try again later." });
+      }
+      const { rows } = await client.query(
+        `INSERT INTO native_inbox (id, sender_id, recipient_id, conversation_id, encrypted_envelope)
+         VALUES ($1, $2, $3, $4, $5::jsonb)
+         ON CONFLICT (id, recipient_id) DO UPDATE SET id = EXCLUDED.id
+           WHERE native_inbox.sender_id = EXCLUDED.sender_id
+             AND native_inbox.conversation_id = EXCLUDED.conversation_id
+         RETURNING id`,
+        [messageId, req.user.id, recipientId, channelId, JSON.stringify(envelope)],
+      );
+      if (!rows[0]) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ error: "That message ID has already been used." });
+      }
+    }
+    await client.query("COMMIT");
+    res.status(202).json({ id: messageId, status: "queued" });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    next(error);
+  } finally {
+    client.release();
+  }
+});
+
 app.get("/api/native/inbox", requireUser, async (req, res, next) => {
   try {
     await pool.query("DELETE FROM native_inbox WHERE expires_at <= NOW()");
     const { rows } = await pool.query(
-      `SELECT id, sender_id, conversation_id, encrypted_envelope, created_at
+      `SELECT id, sender_id, conversation_id,
+              CASE WHEN conversation_id IS NULL THEN 'direct'
+                   WHEN EXISTS (SELECT 1 FROM channels c WHERE c.id = native_inbox.conversation_id)
+                   THEN 'channel' ELSE 'group' END AS conversation_type,
+              encrypted_envelope, created_at
        FROM native_inbox
        WHERE recipient_id = $1 AND encrypted_envelope IS NOT NULL AND expires_at > NOW()
        ORDER BY created_at
@@ -843,6 +936,227 @@ app.post("/api/native/receipts/ack", requireUser, async (req, res, next) => {
       [req.user.id, messageIds],
     );
     res.json({ acknowledged: messageIds.length });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/channels", requireUser, async (req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT c.id, c.name, c.description, c.is_public, c.owner_id, cs.role,
+              COUNT(all_subs.user_id)::int AS subscriber_count
+       FROM channel_subscriptions mine
+       JOIN channels c ON c.id = mine.channel_id
+       JOIN channel_subscriptions all_subs ON all_subs.channel_id = c.id
+       JOIN users u ON u.id = all_subs.user_id AND u.banned = FALSE
+       JOIN channel_subscriptions cs ON cs.channel_id = c.id AND cs.user_id = $1
+       WHERE mine.user_id = $1
+       GROUP BY c.id, cs.role
+       ORDER BY c.created_at DESC`,
+      [req.user.id],
+    );
+    res.json(rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      description: row.description,
+      is_public: row.is_public,
+      owner_id: row.owner_id,
+      role: row.role,
+      subscriber_count: row.subscriber_count,
+    })));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/channels/search", requireUser, async (req, res, next) => {
+  const query = typeof req.query.name === "string" ? req.query.name.trim().slice(0, 48) : "";
+  if (query.length < 2) return res.status(400).json({ error: "Enter at least 2 characters to search channels." });
+  try {
+    const { rows } = await pool.query(
+      `SELECT c.id, c.name, c.description, c.owner_id,
+              COUNT(cs.user_id)::int AS subscriber_count,
+              BOOL_OR(cs.user_id = $2) AS is_subscribed
+       FROM channels c
+       JOIN channel_subscriptions cs ON cs.channel_id = c.id
+       JOIN users u ON u.id = cs.user_id AND u.banned = FALSE
+       WHERE c.is_public AND POSITION(LOWER($1) IN LOWER(c.name)) > 0
+       GROUP BY c.id
+       ORDER BY LOWER(c.name), c.created_at DESC`,
+      [query, req.user.id],
+    );
+    res.json(rows);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/channels", requireUser, async (req, res, next) => {
+  const name = validGroupName(req.body?.name);
+  const description = typeof req.body?.description === "string"
+    ? req.body.description.trim()
+    : "";
+  const isPublic = req.body?.isPublic === true;
+  const requestedMembers = req.body?.memberIds ?? [];
+  if (!name) return res.status(400).json({ error: "Channel names must be 2–48 characters." });
+  if (description.length > 500 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(description)) {
+    return res.status(400).json({ error: "Channel descriptions must be at most 500 safe characters." });
+  }
+  if (!Array.isArray(requestedMembers) || requestedMembers.length > 49 ||
+      requestedMembers.some((id) => !validUserId(id) || id === req.user.id) ||
+      new Set(requestedMembers).size !== requestedMembers.length ||
+      (isPublic && requestedMembers.length)) {
+    return res.status(400).json({ error: "Choose up to 49 unique invitees for a private channel." });
+  }
+  const channelId = randomUUID();
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows: invitees } = await client.query(
+      "SELECT id FROM users WHERE id = ANY($1::uuid[]) AND banned = FALSE AND native_public_key IS NOT NULL",
+      [requestedMembers],
+    );
+    if (invitees.length !== requestedMembers.length) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "One or more invitees are unavailable or have not registered a native encryption key." });
+    }
+    await client.query(
+      "INSERT INTO channels (id, name, description, is_public, owner_id) VALUES ($1, $2, $3, $4, $5)",
+      [channelId, name, description, isPublic, req.user.id],
+    );
+    await client.query(
+      `INSERT INTO channel_subscriptions (channel_id, user_id, role)
+       SELECT $1, $2, 'owner'
+       UNION ALL
+       SELECT $1, unnest($3::uuid[]), 'subscriber'`,
+      [channelId, req.user.id, requestedMembers],
+    );
+    await client.query("COMMIT");
+    res.status(201).json({
+      id: channelId,
+      name,
+      description,
+      is_public: isPublic,
+      owner_id: req.user.id,
+      role: "owner",
+      subscriber_count: requestedMembers.length + 1,
+    });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    next(error);
+  } finally {
+    client.release();
+  }
+});
+
+app.post("/api/channels/:channelId/subscribe", requireUser, async (req, res, next) => {
+  const { channelId } = req.params;
+  if (!validUserId(channelId)) return res.status(400).json({ error: "Choose a valid channel." });
+  try {
+    const { rows } = await pool.query(
+      `INSERT INTO channel_subscriptions (channel_id, user_id)
+       SELECT id, $2 FROM channels WHERE id = $1 AND is_public = TRUE
+       ON CONFLICT (channel_id, user_id) DO NOTHING
+       RETURNING channel_id`,
+      [channelId, req.user.id],
+    );
+    const { rows: channel } = await pool.query(
+      `SELECT c.id, c.name, c.description, c.is_public, c.owner_id,
+              COUNT(cs.user_id)::int AS subscriber_count
+       FROM channels c JOIN channel_subscriptions cs ON cs.channel_id = c.id
+       WHERE c.id = $1 GROUP BY c.id`,
+      [channelId],
+    );
+    if (!channel[0]) return res.status(404).json({ error: "That public channel was not found." });
+    if (!channel[0].is_public) return res.status(403).json({ error: "This channel is private; request an invitation from an administrator." });
+    if (rows.length) {
+      io.to(`user:${req.user.id}`).emit("channel:updated", { id: channelId });
+    }
+    res.json({ ...channel[0], role: "subscriber" });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/channels/:channelId/invitations", requireUser, async (req, res, next) => {
+  const { channelId } = req.params;
+  const userIds = req.body?.userIds;
+  if (!validUserId(channelId) || !Array.isArray(userIds) || userIds.length < 1 || userIds.length > 49 ||
+      userIds.some((id) => !validUserId(id) || id === req.user.id) || new Set(userIds).size !== userIds.length) {
+    return res.status(400).json({ error: "Choose 1–49 unique account IDs to invite." });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows: roles } = await client.query(
+      "SELECT role FROM channel_subscriptions WHERE channel_id = $1 AND user_id = $2 FOR SHARE",
+      [channelId, req.user.id],
+    );
+    if (!roles[0] || !["owner", "admin"].includes(roles[0].role)) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ error: "Only channel administrators can invite subscribers." });
+    }
+    const { rows: users } = await client.query(
+      "SELECT id FROM users WHERE id = ANY($1::uuid[]) AND banned = FALSE AND native_public_key IS NOT NULL",
+      [userIds],
+    );
+    if (users.length !== userIds.length) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "One or more selected accounts are unavailable or have not registered a native encryption key." });
+    }
+    await client.query(
+      `INSERT INTO channel_subscriptions (channel_id, user_id)
+       SELECT $1, unnest($2::uuid[]) ON CONFLICT DO NOTHING`,
+      [channelId, userIds],
+    );
+    await client.query("COMMIT");
+    for (const userId of userIds) io.to(`user:${userId}`).emit("channel:updated", { id: channelId });
+    res.json({ invited: userIds.length });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    next(error);
+  } finally {
+    client.release();
+  }
+});
+
+app.get("/api/channels/:channelId/members", requireUser, async (req, res, next) => {
+  const { channelId } = req.params;
+  if (!validUserId(channelId)) return res.status(400).json({ error: "Choose a valid channel." });
+  try {
+    const { rows } = await pool.query(
+      `SELECT u.id, u.username, u.nickname, u.profile_photo_type AS media_type,
+              encode(u.profile_photo_data, 'base64') AS photo_base64,
+              CASE WHEN u.show_last_seen THEN u.last_seen_at > NOW() - INTERVAL '90 seconds' END AS online,
+              CASE WHEN u.show_last_seen THEN u.last_seen_at ELSE NULL END AS last_seen_at,
+              (u.native_public_key IS NOT NULL) AS native_key_registered,
+              cs.role
+       FROM channel_subscriptions cs
+       JOIN users u ON u.id = cs.user_id AND u.banned = FALSE
+       WHERE cs.channel_id = $1 AND EXISTS (
+         SELECT 1 FROM channel_subscriptions self
+         WHERE self.channel_id = cs.channel_id AND self.user_id = $2
+       )
+       ORDER BY CASE cs.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, cs.joined_at`,
+      [channelId, req.user.id],
+    );
+    if (!rows.length) {
+      const { rows: channel } = await pool.query("SELECT 1 FROM channels WHERE id = $1", [channelId]);
+      return res.status(channel.length ? 403 : 404).json({
+        error: channel.length ? "Subscribe to this channel to view its members." : "That channel was not found.",
+      });
+    }
+    res.json(rows.map((row) => ({
+      id: row.id,
+      username: row.username,
+      nickname: row.nickname,
+      photo_url: mediaDataUrl(row.media_type, row.photo_base64),
+      online: row.online,
+      last_seen_at: row.last_seen_at,
+      native_key_registered: row.native_key_registered,
+      role: row.role,
+    })));
   } catch (error) {
     next(error);
   }

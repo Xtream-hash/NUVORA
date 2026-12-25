@@ -84,6 +84,8 @@ import androidx.work.WorkManager
 import com.nuvora.app.data.Account
 import com.nuvora.app.data.ApiClient
 import com.nuvora.app.data.AuthRepository
+import com.nuvora.app.data.ChannelChat
+import com.nuvora.app.data.ChannelSearchResponse
 import com.nuvora.app.data.Conversation
 import com.nuvora.app.data.DeliveryReceipt
 import com.nuvora.app.data.GroupChat

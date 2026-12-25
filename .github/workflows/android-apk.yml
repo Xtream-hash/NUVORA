@@ -48,7 +48,7 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Build installable debug APK
+      - name: Build native NUVORA debug APK
         working-directory: android
         run: gradle --no-daemon assembleDebug
 
@@ -62,11 +62,11 @@ jobs:
         shell: bash
         run: |
           if [[ -n "$ANDROID_KEYSTORE_BASE64" && -n "$ANDROID_KEY_ALIAS" && -n "$ANDROID_KEYSTORE_PASSWORD" && -n "$ANDROID_KEY_PASSWORD" ]]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/noor-chat-release.jks"
-            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/noor-chat-release.jks"
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/nuvora-release.jks"
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/nuvora-release.jks"
             (cd android && gradle --no-daemon assembleRelease)
             mkdir -p artifacts
-            cp android/app/build/outputs/apk/release/app-release.apk artifacts/noor-chat-release.apk
+            cp android/app/build/outputs/apk/release/app-release.apk artifacts/nuvora-release.apk
           else
             echo "Release signing secrets are not configured; building the installable debug APK only."
           fi
@@ -74,12 +74,12 @@ jobs:
       - name: Stage debug APK
         run: |
           mkdir -p artifacts
-          cp android/app/build/outputs/apk/debug/app-debug.apk artifacts/noor-chat-debug.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk artifacts/nuvora-debug.apk
 
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: noor-chat-android-apk
+          name: nuvora-native-android
           path: artifacts/*.apk
           if-no-files-found: error
           retention-days: 30

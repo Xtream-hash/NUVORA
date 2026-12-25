@@ -37,18 +37,20 @@ Render's HTTPS URL is required for browser installation of the PWA and secure ne
 
 Open the HTTPS site in Chrome. If the browser offers native installation, Noor Chat shows an **Install Noor Chat** button that opens the real browser prompt. Otherwise, use Chrome's menu → **Install app** / **Add to Home screen**. The service worker caches only public app shell assets and an offline help page; it never stores API responses, messages, or admin data.
 
-## Android APK
+## Android app
 
-The `android/` folder is a native Android WebView shell for `com.noorchat.app`, with the Noor Chat launcher artwork, HTTPS-only navigation, microphone permission handling, and file-picker support. The GitHub Actions workflow builds an installable debug APK on pushes to `main` and on manual dispatch. The workflow uploads `noor-chat-android-apk`; download the `.apk` file from the run's **Artifacts** section.
+The `android/` project is being migrated to a standalone Kotlin/Jetpack Compose app with application ID `com.nuvora.app`. Its current native milestone includes account registration/sign-in against the existing HTTPS API, Android Keystore-encrypted session token storage, and conversation-list synchronization. It does not embed the website or use a WebView.
 
-For a signed release build, configure GitHub repository Actions secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEYSTORE_PASSWORD`, and `ANDROID_KEY_PASSWORD`. Generate and store the signing keystore securely outside the repository. Without these secrets, the workflow intentionally produces only the debug APK. This is a native WebView APK, not a Trusted Web Activity, so Digital Asset Links are not required.
+The native client is not yet feature-complete: offline message caching/outbox, real-time native transport, encrypted messaging, push notifications, and chat composition are not implemented. The GitHub Actions workflow builds a debug APK on pushes to `main` and on manual dispatch, uploading it as `nuvora-native-android`. Download the APK from a successful workflow run's **Artifacts** section. A local APK could not be built in the current development environment because the Android SDK and Gradle are unavailable.
+
+For a signed release build, configure GitHub repository Actions secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEYSTORE_PASSWORD`, and `ANDROID_KEY_PASSWORD`. Generate and store the signing keystore securely outside the repository. Without these secrets, the workflow intentionally produces only the debug APK.
 
 ## Technical overview
 
 - Express serves the PWA and JSON APIs.
 - Socket.IO provides live message delivery.
 - PostgreSQL stores accounts, profile photos, public group listings and memberships, messages, group messages, and pending notifications.
-- The Android WebView requests microphone permission only when the user starts recording; browser-based recording requires HTTPS and microphone permission.
+- The native Android app uses Kotlin, Jetpack Compose, Retrofit/OkHttp, DataStore, Room, and WorkManager dependencies. Push notification delivery and native real-time transport still require implementation and server configuration.
 - The admin dashboard is at `/adminxtream`; it requires the configured phone, email, and key and uses an HttpOnly one-hour session cookie.
 - The service worker caches only the app shell, not API responses or messages.
 - Password recovery requests are reviewed at the admin dashboard; recovery codes are single-use and expire after 30 minutes.

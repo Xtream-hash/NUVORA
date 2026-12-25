@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "NoorChat"
+rootProject.name = "Nuvora"
 include(":app")

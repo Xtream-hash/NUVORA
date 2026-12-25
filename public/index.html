@@ -103,12 +103,14 @@
         </header>
 
         <section class="profile-card">
-          <div id="my-avatar" class="avatar avatar-self">N</div>
+          <button id="profile-photo-button" class="avatar avatar-self profile-photo-button" type="button" aria-label="Update profile photo">N</button>
+          <input id="profile-photo-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" hidden>
           <div class="profile-copy">
             <span class="profile-label">YOUR SPACE</span>
             <strong id="my-name">Noor</strong>
             <span id="my-username" class="profile-id"></span>
             <span id="my-id" class="profile-id"></span>
+            <button id="change-photo" class="text-button" type="button">Update photo</button>
             <button id="switch-account" class="text-button" type="button">Switch account</button>
           </div>
           <button id="copy-link" class="copy-button" type="button" title="Copy your link" aria-label="Copy your chat link">
@@ -130,6 +132,17 @@
           <strong>Nothing here yet</strong>
           <span>Search someone's Noor Chat link to say hello.</span>
         </div>
+        <div class="section-heading group-section-heading">
+          <span>GROUPS</span><button id="create-group-button" class="text-button" type="button">+ Create</button>
+        </div>
+        <form id="group-search-form" class="search-wrap group-search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
+          <input id="group-search-input" placeholder="Find a group by name" aria-label="Find a group by name" autocomplete="off">
+          <button type="submit" aria-label="Search groups">↵</button>
+        </form>
+        <p id="group-search-error" class="sidebar-error" role="alert"></p>
+        <nav id="group-search-results" class="conversation-list group-search-results hidden" aria-label="Group search results"></nav>
+        <nav id="group-list" class="conversation-list" aria-label="Your groups"></nav>
         <footer class="sidebar-footer"><span class="online-dot"></span> Your chat link is ready to share</footer>
       </aside>
 
@@ -157,7 +170,11 @@
           <form id="message-form" class="composer">
             <button id="image-button" class="composer-button" type="button" title="Share an image" aria-label="Share an image">▧</button>
             <input id="image-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" hidden>
-            <button id="voice-button" class="composer-button" type="button" title="Record voice message" aria-label="Record voice message">●</button>
+            <input id="video-input" type="file" accept="video/mp4,video/webm" hidden>
+            <button id="video-button" class="composer-button" type="button" title="Share a video (up to 10 MB)" aria-label="Share a video">▶</button>
+            <button id="voice-button" class="composer-button microphone-button" type="button" title="Record a voice message" aria-label="Record a voice message">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2m-7 9v3m-4 0h8"/></svg>
+            </button>
             <textarea id="message-input" rows="1" maxlength="2000" placeholder="Write a message..." aria-label="Write a message"></textarea>
             <span id="character-count" class="character-count"></span>
             <button class="send-button" type="submit" aria-label="Send message">
@@ -168,6 +185,32 @@
         </div>
       </section>
     </main>
+    <dialog id="create-group-dialog" class="app-dialog">
+      <form id="create-group-form" class="dialog-card">
+        <header class="dialog-heading"><div><p class="eyebrow">BETTER TOGETHER</p><h2>Create a group</h2></div><button id="close-group-dialog" class="icon-button" type="button" aria-label="Close">×</button></header>
+        <label for="group-name">Group name</label>
+        <input id="group-name" maxlength="48" minlength="2" placeholder="e.g. Weekend plans" required>
+        <label for="group-photo-input">Group photo</label>
+        <input id="group-photo-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif" required>
+        <label for="group-member-search">Add members by username</label>
+        <div class="member-search-row"><input id="group-member-search" autocomplete="off" placeholder="Enter a member username"><button id="add-group-member" class="button quiet" type="button">Add</button></div>
+        <p id="group-member-error" class="error-message" role="alert"></p>
+        <div id="group-member-list" class="selected-members"></div>
+        <p class="dialog-help">Groups are discoverable by name. Add at least one member; members can invite others by sharing the group name.</p>
+        <p id="create-group-error" class="error-message" role="alert"></p>
+        <div class="dialog-actions"><button id="cancel-group-create" class="button quiet" type="button">Cancel</button><button class="button primary" type="submit">Create group</button></div>
+      </form>
+    </dialog>
+    <dialog id="report-dialog" class="app-dialog">
+      <form id="report-form" class="dialog-card">
+        <header class="dialog-heading"><div><p class="eyebrow">SAFETY & SUPPORT</p><h2>Report this account</h2></div><button id="close-report-dialog" class="icon-button" type="button" aria-label="Close">×</button></header>
+        <p id="report-description" class="dialog-help"></p>
+        <label for="report-details">What happened?</label>
+        <textarea id="report-details" maxlength="2000" minlength="10" rows="5" placeholder="Describe the issue (10–2,000 characters)." required></textarea>
+        <p id="report-error" class="error-message" role="alert"></p>
+        <div class="dialog-actions"><button id="cancel-report" class="button quiet" type="button">Cancel</button><button class="button primary" type="submit">Send report</button></div>
+      </form>
+    </dialog>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
     <script src="/socket.io/socket.io.js"></script>
     <script src="/app.js" defer></script>

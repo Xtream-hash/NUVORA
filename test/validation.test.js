@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   normalizeUsername,
   normalizeEmail,
+  validGroupName,
   validPassword,
   validMessage,
   validNickname,
@@ -15,6 +16,13 @@ test("nickname validation trims and normalizes whitespace", () => {
   assert.equal(validNickname("x"), null);
   assert.equal(validNickname("a".repeat(33)), null);
   assert.equal(validNickname("Noor\nChat"), null);
+});
+
+test("group names are normalized and limited to 2–48 safe characters", () => {
+  assert.equal(validGroupName("  Noor   friends "), "Noor friends");
+  assert.equal(validGroupName("x"), null);
+  assert.equal(validGroupName("x".repeat(49)), null);
+  assert.equal(validGroupName("Noor\nfriends"), null);
 });
 
 test("message validation rejects empty and oversized messages", () => {

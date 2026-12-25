@@ -16,16 +16,45 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS privacy_accepted_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS guidelines_accepted_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_photo_type VARCHAR(40);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_photo_data BYTEA;
 UPDATE users SET username = 'member' || LEFT(REPLACE(id::text, '-', ''), 25) || '7'
   WHERE username IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS users_username_unique_idx ON users (LOWER(username));
+
+CREATE TABLE IF NOT EXISTS chat_groups (
+  id UUID PRIMARY KEY,
+  name VARCHAR(48) NOT NULL,
+  photo_type VARCHAR(40) NOT NULL,
+  photo_data BYTEA NOT NULL,
+  owner_id UUID NOT NULL REFERENCES users(id),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS group_members (
+  group_id UUID NOT NULL REFERENCES chat_groups(id) ON DELETE CASCADE,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (group_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS group_messages (
+  id UUID PRIMARY KEY,
+  group_id UUID NOT NULL REFERENCES chat_groups(id) ON DELETE CASCADE,
+  sender_id UUID NOT NULL REFERENCES users(id),
+  body VARCHAR(2000),
+  kind VARCHAR(8) NOT NULL DEFAULT 'text' CHECK (kind IN ('text', 'image', 'voice', 'video')),
+  media_type VARCHAR(40),
+  media_data BYTEA,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
 CREATE TABLE IF NOT EXISTS messages (
   id UUID PRIMARY KEY,
   sender_id UUID NOT NULL REFERENCES users(id),
   recipient_id UUID NOT NULL REFERENCES users(id),
   body VARCHAR(2000),
-  kind VARCHAR(8) NOT NULL DEFAULT 'text' CHECK (kind IN ('text', 'image', 'voice')),
+  kind VARCHAR(8) NOT NULL DEFAULT 'text' CHECK (kind IN ('text', 'image', 'voice', 'video')),
   media_type VARCHAR(40),
   media_data BYTEA,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -33,6 +62,19 @@ CREATE TABLE IF NOT EXISTS messages (
 
 ALTER TABLE messages ALTER COLUMN body DROP NOT NULL;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS kind VARCHAR(8) NOT NULL DEFAULT 'text';
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'messages'::regclass
+      AND conname = 'messages_kind_check'
+      AND pg_get_constraintdef(oid) LIKE '%video%'
+  ) THEN
+    ALTER TABLE messages DROP CONSTRAINT IF EXISTS messages_kind_check;
+    ALTER TABLE messages ADD CONSTRAINT messages_kind_check
+      CHECK (kind IN ('text', 'image', 'voice', 'video'));
+  END IF;
+END $$;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_type VARCHAR(40);
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_data BYTEA;
 
@@ -78,6 +120,8 @@ CREATE INDEX IF NOT EXISTS messages_sender_recipient_created_idx
 CREATE INDEX IF NOT EXISTS messages_recipient_sender_created_idx
   ON messages (recipient_id, sender_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS users_last_seen_idx ON users (last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS group_members_user_idx ON group_members (user_id, joined_at DESC);
+CREATE INDEX IF NOT EXISTS group_messages_group_created_idx ON group_messages (group_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS notifications_user_unread_idx ON notifications (user_id, created_at DESC)
   WHERE read_at IS NULL;
 CREATE INDEX IF NOT EXISTS reports_status_created_idx ON reports (status, created_at DESC);

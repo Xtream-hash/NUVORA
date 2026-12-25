@@ -1,4 +1,4 @@
-const CACHE_NAME = "noor-chat-shell-v4";
+const CACHE_NAME = "noor-chat-shell-v5";
 const SHELL_ASSETS = [
   "/",
   "/offline.html",

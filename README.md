@@ -8,6 +8,8 @@ Noor Chat is an installable messaging app. Users create a unique username and pa
 
 Passwords are salted and hashed with Node.js scrypt. Account tokens remain in the browser's local storage so existing accounts continue working; clearing browser data loses the local session, but users can sign in again with username and password. Older accounts created before passwords were introduced can request admin-reviewed recovery. The administrator must independently verify a user's identity before sharing a single-use recovery code through a trusted channel.
 
+Users can update their profile photo, create groups with a name and photo, invite members by username, and discover/join groups by searching their names. Group names, photos, and member counts are visible to signed-in users so groups can be found. Group members can send text, images (up to 2 MB), voice recordings (up to 2 MB), and videos (up to 10 MB). Attachment storage is in PostgreSQL; media is not end-to-end encrypted.
+
 The app administrator can see current online status and account IDs, review and delete messages, send notifications, ban/unban accounts, and reply to user reports. Set `ADMIN_PHONE`, `ADMIN_EMAIL`, and `ADMIN_KEY`; all three must match exactly to create an admin session. Keep all admin secrets in Render environment settings. Admin sessions expire after one hour.
 
 ## Run locally
@@ -45,7 +47,8 @@ For a signed release build, configure GitHub repository Actions secrets `ANDROID
 
 - Express serves the PWA and JSON APIs.
 - Socket.IO provides live message delivery.
-- PostgreSQL stores accounts, messages, and pending notifications.
+- PostgreSQL stores accounts, profile photos, public group listings and memberships, messages, group messages, and pending notifications.
+- The Android WebView requests microphone permission only when the user starts recording; browser-based recording requires HTTPS and microphone permission.
 - The admin dashboard is at `/adminxtream`; it requires the configured phone, email, and key and uses an HttpOnly one-hour session cookie.
 - The service worker caches only the app shell, not API responses or messages.
 - Password recovery requests are reviewed at the admin dashboard; recovery codes are single-use and expire after 30 minutes.

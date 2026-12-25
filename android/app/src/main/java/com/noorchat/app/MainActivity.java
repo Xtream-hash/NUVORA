@@ -87,13 +87,36 @@ public final class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
-        if (requestCode != AUDIO_PERMISSION_REQUEST || pendingAudioRequest == null) return;
-        if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
-            pendingAudioRequest.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
-        } else {
-            pendingAudioRequest.deny();
-        }
+        if (requestCode != AUDIO_PERMISSION_REQUEST) return;
+        PermissionRequest request = pendingAudioRequest;
         pendingAudioRequest = null;
+        if (request == null) return;
+        boolean audioGranted = false;
+        for (int index = 0; index < permissions.length; index++) {
+            if (Manifest.permission.RECORD_AUDIO.equals(permissions[index])
+                    && results[index] == PackageManager.PERMISSION_GRANTED) {
+                audioGranted = true;
+                break;
+            }
+        }
+        if (audioGranted) {
+            request.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+        } else {
+            request.deny();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (pendingAudioRequest != null) {
+            pendingAudioRequest.deny();
+            pendingAudioRequest = null;
+        }
+        if (webView != null) {
+            webView.destroy();
+            webView = null;
+        }
+        super.onDestroy();
     }
 
     private final class SecureWebViewClient extends WebViewClient {
@@ -158,6 +181,10 @@ public final class MainActivity extends Activity {
             }
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                 request.grant(resources);
+                return;
+            }
+            if (pendingAudioRequest != null) {
+                request.deny();
                 return;
             }
             pendingAudioRequest = request;

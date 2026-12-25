@@ -10,6 +10,7 @@ import { hashPassword, verifyPassword } from "./server/passwords.js";
 import {
   normalizeEmail,
   normalizeUsername,
+  validGroupName,
   validMessage,
   validNickname,
   validPassword,
@@ -48,7 +49,11 @@ const adminSessionLifetimeMs = 60 * 60 * 1000;
 const mediaTypes = {
   image: new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]),
   voice: new Set(["audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/wav"]),
+  video: new Set(["video/mp4", "video/webm"]),
 };
+const maxImageBytes = 2 * 1024 * 1024;
+const maxVideoBytes = 10 * 1024 * 1024;
+const maxAudioBytes = 2 * 1024 * 1024;
 
 app.disable("x-powered-by");
 app.set("trust proxy", 1);
@@ -67,7 +72,7 @@ app.use((req, res, next) => {
   });
   next();
 });
-app.use(express.json({ limit: "8mb" }));
+app.use(express.json({ limit: "16mb" }));
 
 function bearerToken(req) {
   const value = req.get("authorization") || "";
@@ -104,6 +109,37 @@ function equalSecret(left, right) {
 
 function getClientKey(req) {
   return req.ip || req.socket.remoteAddress || "unknown";
+}
+
+function readMedia(base64, maxBytes) {
+  if (typeof base64 !== "string" || base64.length > Math.ceil(maxBytes / 3) * 4 + 4) {
+    return null;
+  }
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(base64)) {
+    return null;
+  }
+  const media = Buffer.from(base64, "base64");
+  return media.length > 0 && media.length <= maxBytes ? media : null;
+}
+
+function mediaDataUrl(mediaType, base64) {
+  return base64 ? `data:${mediaType};base64,${base64}` : null;
+}
+
+function mediaMessageUrl(messageId) {
+  return `/api/messages/${encodeURIComponent(messageId)}/media`;
+}
+
+function withMediaUrl(row) {
+  return {
+    ...row,
+    media_url: row.media_type ? mediaMessageUrl(row.id) : null,
+  };
+}
+
+async function joinUserToGroup(userId, groupId) {
+  const sockets = await io.in(`user:${userId}`).fetchSockets();
+  await Promise.all(sockets.map((socket) => socket.join(`group:${groupId}`)));
 }
 
 function allowAttempt(store, key, maximum, windowMs) {
@@ -280,7 +316,9 @@ app.post("/api/login", async (req, res, next) => {
   }
   try {
     const { rows } = await pool.query(
-      "SELECT id, username, nickname, banned, password_hash FROM users WHERE LOWER(username) = $1",
+      `SELECT id, username, nickname, banned, password_hash, profile_photo_type,
+              encode(profile_photo_data, 'base64') AS profile_photo_base64
+       FROM users WHERE LOWER(username) = $1`,
       [username],
     );
     const user = rows[0];
@@ -294,7 +332,13 @@ app.post("/api/login", async (req, res, next) => {
       [user.id, hashToken(token)],
     );
     accountLoginAttempts.delete(key);
-    res.json({ id: user.id, username: user.username, nickname: user.nickname, token });
+    res.json({
+      id: user.id,
+      username: user.username,
+      nickname: user.nickname,
+      photo_url: mediaDataUrl(user.profile_photo_type, user.profile_photo_base64),
+      token,
+    });
   } catch (error) {
     next(error);
   }
@@ -344,7 +388,9 @@ app.post("/api/password-reset", async (req, res, next) => {
   try {
     await client.query("BEGIN");
     const { rows } = await client.query(
-      `SELECT r.id AS request_id, u.id AS user_id, u.nickname
+      `SELECT r.id AS request_id, u.id AS user_id, u.nickname,
+              u.profile_photo_type,
+              encode(u.profile_photo_data, 'base64') AS profile_photo_base64
        FROM password_reset_requests r
        JOIN users u ON u.id = r.user_id
        WHERE LOWER(u.username) = $1 AND r.reset_token_hash = $2
@@ -369,7 +415,13 @@ app.post("/api/password-reset", async (req, res, next) => {
       [rows[0].request_id],
     );
     await client.query("COMMIT");
-    res.json({ id: rows[0].user_id, username, nickname: rows[0].nickname, token });
+    res.json({
+      id: rows[0].user_id,
+      username,
+      nickname: rows[0].nickname,
+      photo_url: mediaDataUrl(rows[0].profile_photo_type, rows[0].profile_photo_base64),
+      token,
+    });
   } catch (error) {
     await client.query("ROLLBACK");
     next(error);
@@ -429,8 +481,267 @@ app.post("/api/users", async (req, res, next) => {
   }
 });
 
-app.get("/api/me", requireUser, (req, res) => {
-  res.json({ id: req.user.id, username: req.user.username, nickname: req.user.nickname });
+app.get("/api/me", requireUser, async (req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT id, username, nickname, profile_photo_type,
+              encode(profile_photo_data, 'base64') AS profile_photo_base64
+       FROM users WHERE id = $1`,
+      [req.user.id],
+    );
+    const profile = rows[0];
+    res.json({
+      id: profile.id,
+      username: profile.username,
+      nickname: profile.nickname,
+      photo_url: mediaDataUrl(profile.profile_photo_type, profile.profile_photo_base64),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.put("/api/me/photo", requireUser, async (req, res, next) => {
+  const mediaType = req.body?.mediaType;
+  const base64 = req.body?.base64;
+  const media = readMedia(base64, maxImageBytes);
+  if (!media || !mediaTypes.image.has(mediaType)) {
+    return res.status(400).json({ error: "Choose a supported image up to 2 MB." });
+  }
+  try {
+    await pool.query(
+      "UPDATE users SET profile_photo_type = $2, profile_photo_data = $3 WHERE id = $1",
+      [req.user.id, mediaType, media],
+    );
+    const photoUrl = mediaDataUrl(mediaType, base64);
+    io.emit("profile:updated", { id: req.user.id });
+    res.json({ photo_url: photoUrl });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/groups", requireUser, async (req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT g.id, g.name, g.owner_id,
+              encode(g.photo_data, 'base64') AS photo_base64,
+              g.photo_type AS media_type, COUNT(DISTINCT gm_all.user_id)::int AS member_count,
+              MAX(m.created_at) AS last_message_at
+       FROM group_members mine
+       JOIN chat_groups g ON g.id = mine.group_id
+       JOIN group_members gm_all ON gm_all.group_id = g.id
+       LEFT JOIN group_messages m ON m.group_id = g.id
+       WHERE mine.user_id = $1
+       GROUP BY g.id, g.name, g.owner_id, g.photo_data, g.photo_type, g.created_at
+       ORDER BY COALESCE(MAX(m.created_at), g.created_at) DESC`,
+      [req.user.id],
+    );
+    res.json(rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      owner_id: row.owner_id,
+      member_count: row.member_count,
+      last_message_at: row.last_message_at,
+      photo_url: mediaDataUrl(row.media_type, row.photo_base64),
+      type: "group",
+    })));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/groups/search", requireUser, async (req, res, next) => {
+  const query = typeof req.query.name === "string" ? req.query.name.trim().slice(0, 48) : "";
+  if (query.length < 2) {
+    return res.status(400).json({ error: "Enter at least 2 characters to search group names." });
+  }
+  try {
+    const { rows } = await pool.query(
+      `SELECT g.id, g.name, encode(g.photo_data, 'base64') AS photo_base64,
+              g.photo_type AS media_type, COUNT(gm.user_id)::int AS member_count,
+              BOOL_OR(gm.user_id = $2) AS is_member
+       FROM chat_groups g
+       JOIN group_members gm ON gm.group_id = g.id
+       WHERE POSITION(LOWER($1) IN LOWER(g.name)) > 0
+       GROUP BY g.id
+       ORDER BY LOWER(g.name), g.created_at DESC`,
+      [query, req.user.id],
+    );
+    res.json(rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      member_count: row.member_count,
+      is_member: row.is_member,
+      photo_url: mediaDataUrl(row.media_type, row.photo_base64),
+    })));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/groups", requireUser, async (req, res, next) => {
+  const name = validGroupName(req.body?.name);
+  const mediaType = req.body?.photoType;
+  const photoBase64 = req.body?.photoBase64;
+  const photo = readMedia(photoBase64, maxImageBytes);
+  const requestedMembers = req.body?.memberIds;
+  if (!name) {
+    return res.status(400).json({ error: "Group names must be 2–48 characters." });
+  }
+  if (!photo || !mediaTypes.image.has(mediaType)) {
+    return res.status(400).json({ error: "Choose a group photo up to 2 MB." });
+  }
+  if (!Array.isArray(requestedMembers)) {
+    return res.status(400).json({ error: "Select at least one other member for the group." });
+  }
+  const memberIds = [...new Set(requestedMembers)];
+  if (memberIds.length < 1 || memberIds.length > 49 ||
+      memberIds.some((id) => !validUserId(id) || id === req.user.id)) {
+    return res.status(400).json({ error: "Choose 1–49 valid members other than yourself." });
+  }
+  const client = await pool.connect();
+  const groupId = randomUUID();
+  try {
+    await client.query("BEGIN");
+    const { rows: members } = await client.query(
+      "SELECT id FROM users WHERE id = ANY($1::uuid[]) AND banned = FALSE",
+      [memberIds],
+    );
+    if (members.length !== memberIds.length) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "One or more selected accounts are unavailable." });
+    }
+    await client.query(
+      "INSERT INTO chat_groups (id, name, photo_type, photo_data, owner_id) VALUES ($1, $2, $3, $4, $5)",
+      [groupId, name, mediaType, photo, req.user.id],
+    );
+    await client.query(
+      `INSERT INTO group_members (group_id, user_id)
+       SELECT $1, unnest($2::uuid[])`,
+      [groupId, [req.user.id, ...memberIds]],
+    );
+    await client.query("COMMIT");
+    const group = {
+      id: groupId,
+      name,
+      owner_id: req.user.id,
+      member_count: memberIds.length + 1,
+      photo_url: mediaDataUrl(mediaType, photoBase64),
+      type: "group",
+    };
+    for (const memberId of [req.user.id, ...memberIds]) {
+      await joinUserToGroup(memberId, groupId).catch((error) => {
+        console.error("Could not add a group member to live delivery:", { groupId, memberId, error });
+      });
+    }
+    io.to([req.user.id, ...memberIds].map((memberId) => `user:${memberId}`))
+      .emit("group:updated", { id: groupId });
+    res.status(201).json(group);
+  } catch (error) {
+    await client.query("ROLLBACK");
+    next(error);
+  } finally {
+    client.release();
+  }
+});
+
+app.post("/api/groups/:groupId/join", requireUser, async (req, res, next) => {
+  const { groupId } = req.params;
+  if (!validUserId(groupId)) return res.status(400).json({ error: "Choose a valid group." });
+  try {
+    const { rows } = await pool.query(
+      `INSERT INTO group_members (group_id, user_id)
+       SELECT id, $2 FROM chat_groups WHERE id = $1
+       ON CONFLICT DO NOTHING
+       RETURNING group_id`,
+      [groupId, req.user.id],
+    );
+    const { rows: groups } = await pool.query(
+      `SELECT g.id, g.name, g.owner_id, g.photo_type AS media_type,
+              encode(g.photo_data, 'base64') AS photo_base64,
+              (SELECT COUNT(*)::int FROM group_members WHERE group_id = g.id) AS member_count
+       FROM chat_groups g WHERE g.id = $1`,
+      [groupId],
+    );
+    if (!groups[0]) return res.status(404).json({ error: "That group was not found." });
+    const group = {
+      id: groups[0].id,
+      name: groups[0].name,
+      owner_id: groups[0].owner_id,
+      member_count: groups[0].member_count,
+      photo_url: mediaDataUrl(groups[0].media_type, groups[0].photo_base64),
+      type: "group",
+    };
+    await joinUserToGroup(req.user.id, groupId).catch((error) => {
+      console.error("Could not add a joined member to live delivery:", { groupId, userId: req.user.id, error });
+    });
+    if (rows.length) io.to(`group:${groupId}`).emit("group:updated", { id: groupId });
+    res.json(group);
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/groups/:groupId/messages", requireUser, async (req, res, next) => {
+  const { groupId } = req.params;
+  if (!validUserId(groupId)) return res.status(400).json({ error: "Choose a valid group." });
+  try {
+    const { rows: memberships } = await pool.query(
+      "SELECT 1 FROM group_members WHERE group_id = $1 AND user_id = $2",
+      [groupId, req.user.id],
+    );
+    if (!memberships[0]) return res.status(403).json({ error: "Join this group to view its messages." });
+    const { rows } = await pool.query(
+      `SELECT m.id, m.group_id, m.sender_id, u.nickname AS sender_nickname,
+              m.body, m.kind, m.media_type, m.created_at
+       FROM group_messages m
+       JOIN users u ON u.id = m.sender_id
+       WHERE m.group_id = $1
+       ORDER BY m.created_at DESC LIMIT 100`,
+      [groupId, req.user.id],
+    );
+    res.json(rows.reverse().map((row) => withMediaUrl(row)));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/groups/:groupId/media", requireUser, async (req, res, next) => {
+  const { groupId } = req.params;
+  const kind = req.body?.kind;
+  const mediaType = req.body?.mediaType;
+  const base64 = req.body?.base64;
+  if (!validUserId(groupId) || !["image", "voice", "video"].includes(kind) ||
+      !mediaTypes[kind]?.has(mediaType)) {
+    return res.status(400).json({ error: "This group attachment is not supported." });
+  }
+  const maxBytes = kind === "video" ? maxVideoBytes : kind === "image" ? maxImageBytes : maxAudioBytes;
+  const media = readMedia(base64, maxBytes);
+  if (!media) return res.status(400).json({ error: `Attachments must be ${maxBytes / 1024 / 1024} MB or smaller.` });
+  try {
+    const { rows: memberships } = await pool.query(
+      `SELECT 1 FROM group_members gm JOIN chat_groups g ON g.id = gm.group_id
+       WHERE gm.group_id = $1 AND gm.user_id = $2`,
+      [groupId, req.user.id],
+    );
+    if (!memberships[0]) return res.status(403).json({ error: "Join this group before sending a message." });
+    const { rows } = await pool.query(
+      `INSERT INTO group_messages (id, group_id, sender_id, kind, media_type, media_data)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING id, group_id, sender_id, kind, media_type, created_at`,
+      [randomUUID(), groupId, req.user.id, kind, mediaType, media],
+    );
+    const saved = {
+      ...rows[0],
+      sender_nickname: req.user.nickname,
+      media_url: mediaMessageUrl(rows[0].id),
+    };
+    io.to(`group:${groupId}`).emit("message:new", saved);
+    res.status(201).json(saved);
+  } catch (error) {
+    next(error);
+  }
 });
 
 app.get("/api/users/check-username/:username", async (req, res) => {
@@ -455,23 +766,39 @@ app.get("/api/users/search/:username", requireUser, async (req, res) => {
   const username = normalizeUsername(req.params.username);
   if (!username) return res.status(400).json({ error: "Enter a valid Noor Chat username." });
   const { rows } = await pool.query(
-    "SELECT id, username, nickname FROM users WHERE LOWER(username) = $1 AND banned = FALSE",
+    `SELECT id, username, nickname, profile_photo_type,
+            encode(profile_photo_data, 'base64') AS profile_photo_base64
+     FROM users WHERE LOWER(username) = $1 AND banned = FALSE`,
     [username],
   );
   if (!rows[0]) return res.status(404).json({ error: "No active Noor Chat account was found." });
   if (rows[0].id === req.user.id) return res.status(409).json({ error: "That is your own account." });
-  res.json(rows[0]);
+  res.json({
+    id: rows[0].id,
+    username: rows[0].username,
+    nickname: rows[0].nickname,
+    photo_url: mediaDataUrl(rows[0].profile_photo_type, rows[0].profile_photo_base64),
+    type: "user",
+  });
 });
 
 app.get("/api/users/:id", requireUser, async (req, res, next) => {
   if (!validUserId(req.params.id)) return res.status(400).json({ error: "Enter a valid Noor Chat link or ID." });
   try {
     const { rows } = await pool.query(
-      "SELECT id, username, nickname FROM users WHERE id = $1 AND banned = FALSE",
+      `SELECT id, username, nickname, profile_photo_type,
+              encode(profile_photo_data, 'base64') AS profile_photo_base64
+       FROM users WHERE id = $1 AND banned = FALSE`,
       [req.params.id],
     );
     if (!rows[0]) return res.status(404).json({ error: "No active Noor Chat user was found." });
-    res.json(rows[0]);
+    res.json({
+      id: rows[0].id,
+      username: rows[0].username,
+      nickname: rows[0].nickname,
+      photo_url: mediaDataUrl(rows[0].profile_photo_type, rows[0].profile_photo_base64),
+      type: "user",
+    });
   } catch (error) {
     next(error);
   }
@@ -480,15 +807,23 @@ app.get("/api/users/:id", requireUser, async (req, res, next) => {
 app.get("/api/conversations", requireUser, async (req, res, next) => {
   try {
     const { rows } = await pool.query(
-      `SELECT u.id, u.nickname, MAX(m.created_at) AS last_message_at
+      `SELECT u.id, u.nickname, u.profile_photo_type,
+              encode(u.profile_photo_data, 'base64') AS profile_photo_base64,
+              MAX(m.created_at) AS last_message_at
        FROM messages m
        JOIN users u ON u.id = CASE WHEN m.sender_id = $1 THEN m.recipient_id ELSE m.sender_id END
        WHERE (m.sender_id = $1 OR m.recipient_id = $1) AND u.banned = FALSE
-       GROUP BY u.id, u.nickname
+       GROUP BY u.id, u.nickname, u.profile_photo_type, u.profile_photo_data
        ORDER BY last_message_at DESC`,
       [req.user.id],
     );
-    res.json(rows);
+    res.json(rows.map((row) => ({
+      id: row.id,
+      nickname: row.nickname,
+      last_message_at: row.last_message_at,
+      photo_url: mediaDataUrl(row.profile_photo_type, row.profile_photo_base64),
+      type: "user",
+    })));
   } catch (error) {
     next(error);
   }
@@ -513,8 +848,7 @@ app.get("/api/conversations/:peerId/messages", requireUser, async (req, res, nex
   if (!validUserId(req.params.peerId)) return res.status(400).json({ error: "Invalid chat link." });
   try {
     const { rows } = await pool.query(
-      `SELECT id, sender_id, recipient_id, body, kind, media_type,
-              encode(media_data, 'base64') AS media_base64, created_at
+      `SELECT id, sender_id, recipient_id, body, kind, media_type, created_at
        FROM messages
        WHERE (sender_id = $1 AND recipient_id = $2)
           OR (sender_id = $2 AND recipient_id = $1)
@@ -522,13 +856,32 @@ app.get("/api/conversations/:peerId/messages", requireUser, async (req, res, nex
        LIMIT 100`,
       [req.user.id, req.params.peerId],
     );
-    res.json(rows.reverse().map((message) => ({
-      ...message,
-      media_url: message.media_base64
-        ? `data:${message.media_type};base64,${message.media_base64}`
-        : null,
-      media_base64: undefined,
-    })));
+    res.json(rows.reverse().map((message) => withMediaUrl(message)));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/messages/:messageId/media", requireUser, async (req, res, next) => {
+  const { messageId } = req.params;
+  if (!validUserId(messageId)) {
+    return res.status(400).json({ error: "Invalid message attachment." });
+  }
+  try {
+    const { rows } = await pool.query(
+      `SELECT media_type, media_data FROM messages
+       WHERE id = $1 AND media_data IS NOT NULL AND (sender_id = $2 OR recipient_id = $2)
+       UNION ALL
+       SELECT m.media_type, m.media_data FROM group_messages m
+       JOIN group_members gm ON gm.group_id = m.group_id
+       WHERE m.id = $1 AND m.media_data IS NOT NULL AND gm.user_id = $2
+       LIMIT 1`,
+      [messageId, req.user.id],
+    );
+    if (!rows[0]) return res.status(404).json({ error: "That attachment was not found." });
+    res.set({ "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" })
+      .type(rows[0].media_type)
+      .send(rows[0].media_data);
   } catch (error) {
     next(error);
   }
@@ -542,21 +895,13 @@ app.post("/api/conversations/:peerId/media", requireUser, async (req, res, next)
   if (!validUserId(recipientId) || recipientId === req.user.id) {
     return res.status(400).json({ error: "Invalid recipient." });
   }
-  if (!["image", "voice"].includes(kind) || typeof base64 !== "string" || base64.length > 2700000) {
+  if (!["image", "voice", "video"].includes(kind) || typeof base64 !== "string" ||
+      !mediaTypes[kind]?.has(mediaType)) {
     return res.status(400).json({ error: "The attachment is too large or unsupported." });
   }
-  if (!mediaTypes[kind].has(mediaType)) {
-    return res.status(400).json({ error: "This media type is not supported." });
-  }
-  let media;
-  try {
-    media = Buffer.from(base64, "base64");
-  } catch {
-    return res.status(400).json({ error: "The attachment is invalid." });
-  }
-  if (media.length === 0 || media.length > 2 * 1024 * 1024) {
-    return res.status(400).json({ error: "Attachments must be 2 MB or smaller." });
-  }
+  const maxBytes = kind === "video" ? maxVideoBytes : kind === "image" ? maxImageBytes : maxAudioBytes;
+  const media = readMedia(base64, maxBytes);
+  if (!media) return res.status(400).json({ error: `Attachments must be ${maxBytes / 1024 / 1024} MB or smaller.` });
   try {
     const { rows: recipients } = await pool.query(
       "SELECT id FROM users WHERE id = $1 AND banned = FALSE",
@@ -571,7 +916,7 @@ app.post("/api/conversations/:peerId/media", requireUser, async (req, res, next)
       [randomUUID(), req.user.id, recipientId, kind, mediaType, media],
     );
     const saved = rows[0];
-    saved.media_url = `data:${mediaType};base64,${base64}`;
+    saved.media_url = mediaMessageUrl(saved.id);
     io.to(`user:${recipientId}`).emit("message:new", saved);
     io.to(`user:${req.user.id}`).emit("message:new", saved);
     res.status(201).json(saved);
@@ -621,12 +966,40 @@ io.use(async (socket, next) => {
 io.on("connection", (socket) => {
   const sender = socket.user;
   socket.join(`user:${sender.id}`);
+  pool.query("SELECT group_id FROM group_members WHERE user_id = $1", [sender.id])
+    .then(({ rows }) => Promise.all(rows.map(({ group_id }) => socket.join(`group:${group_id}`))))
+    .catch((error) => console.error("Could not join group chat rooms:", error));
   pool.query("UPDATE users SET last_seen_at = NOW() WHERE id = $1", [sender.id]).catch((error) => {
     console.error("Could not update last-seen time:", error);
   });
 
   socket.on("message:send", async (payload, acknowledge) => {
     const respond = typeof acknowledge === "function" ? acknowledge : () => {};
+    const groupId = payload?.groupId;
+    if (validUserId(groupId)) {
+      const body = validMessage(payload?.body);
+      if (!body) return respond({ error: "Enter a message up to 2,000 characters." });
+      try {
+        const { rows: memberships } = await pool.query(
+          "SELECT 1 FROM group_members WHERE group_id = $1 AND user_id = $2",
+          [groupId, sender.id],
+        );
+        if (!memberships[0]) return respond({ error: "Join this group before sending a message." });
+        const { rows } = await pool.query(
+          `INSERT INTO group_messages (id, group_id, sender_id, body, kind)
+           VALUES ($1, $2, $3, $4, 'text')
+           RETURNING id, group_id, sender_id, body, kind, created_at`,
+          [randomUUID(), groupId, sender.id, body],
+        );
+        const saved = { ...rows[0], sender_nickname: sender.nickname };
+        io.to(`group:${groupId}`).emit("message:new", saved);
+        respond({ message: saved });
+      } catch (error) {
+        console.error("Could not send group message:", error);
+        respond({ error: "Your message could not be sent. Please try again." });
+      }
+      return;
+    }
     const recipientId = payload?.recipientId;
     const body = validMessage(payload?.body);
     if (!validUserId(recipientId) || recipientId === sender.id || !body) {

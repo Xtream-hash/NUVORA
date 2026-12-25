@@ -9,6 +9,13 @@ export function validNickname(value) {
   return nickname;
 }
 
+export function validGroupName(value) {
+  if (typeof value !== "string" || /[\u0000-\u001f\u007f]/u.test(value)) return null;
+  const name = value.trim().replace(/\s+/g, " ");
+  if (name.length < 2 || name.length > 48) return null;
+  return name;
+}
+
 export function normalizeUsername(value) {
   if (typeof value !== "string") return null;
   const username = value.trim().toLowerCase();

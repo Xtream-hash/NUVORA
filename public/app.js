@@ -10,6 +10,9 @@ let mediaRecorder = null;
 let voiceChunks = [];
 let usernameCheckTimer;
 let installPrompt = null;
+let groupMembers = [];
+let reportingPeer = null;
+const mediaObjectUrls = new Set();
 
 function readAccount() {
   try {
@@ -49,6 +52,17 @@ function api(path, options = {}) {
   });
 }
 
+async function apiMedia(path) {
+  const response = await fetch(path, {
+    headers: account?.token ? { Authorization: `Bearer ${account.token}` } : {},
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(data.error || "This attachment could not be loaded.");
+  }
+  return URL.createObjectURL(await response.blob());
+}
+
 function showToast(message) {
   toast.textContent = message;
   toast.classList.add("visible");
@@ -62,6 +76,24 @@ function setError(selector, message) {
 
 function initials(name) {
   return (name || "?").trim().slice(0, 1).toUpperCase();
+}
+
+function setAvatar(element, name, photoUrl) {
+  element.textContent = initials(name);
+  element.style.backgroundImage = photoUrl ? `url("${photoUrl}")` : "";
+  element.classList.toggle("has-photo", Boolean(photoUrl));
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.addEventListener("load", () => {
+      const result = String(reader.result);
+      resolve(result.slice(result.indexOf(",") + 1));
+    });
+    reader.addEventListener("error", () => reject(new Error("This file could not be read.")));
+    reader.readAsDataURL(file);
+  });
 }
 
 function shareUrl(id = account.id) {
@@ -99,11 +131,12 @@ function showApp() {
   document.querySelector("#my-name").textContent = account.nickname;
   document.querySelector("#my-username").textContent = `@${account.username}`;
   document.querySelector("#my-id").textContent = `ID · ${account.id.slice(0, 8)}`;
-  document.querySelector("#my-avatar").textContent = initials(account.nickname);
+  setAvatar(document.querySelector("#profile-photo-button"), account.nickname, account.photo_url);
   document.title = `Noor Chat · ${account.nickname}`;
   connectSocket();
   loadNotifications();
   loadConversations();
+  loadGroups();
   updateInstallControls();
   const sharedId = location.pathname.match(/^\/u\/([0-9a-f-]+)\/?$/i)?.[1];
   if (sharedId && isUuid(sharedId) && sharedId !== account.id) {
@@ -122,9 +155,11 @@ function connectSocket() {
     }
   });
   socket.on("message:new", (message) => {
-    const peerId = message.sender_id === account.id ? message.recipient_id : message.sender_id;
+    const peerId = message.group_id || (message.sender_id === account.id ? message.recipient_id : message.sender_id);
+    const peerType = message.group_id ? "group" : "user";
     loadConversations();
-    if (activePeer?.id === peerId) {
+    if (message.group_id) loadGroups();
+    if (activePeer?.id === peerId && activePeer.type === peerType) {
       appendMessage(message);
     } else if (message.sender_id !== account.id) {
       showToast("New message received");
@@ -138,6 +173,21 @@ function connectSocket() {
   });
   socket.on("report:reply", (reply) => {
     showToast(`Admin reply: ${reply.reply}`);
+  });
+  socket.on("group:updated", () => {
+    loadGroups();
+    if (document.querySelector("#group-search-input").value.trim()) searchGroups();
+  });
+  socket.on("profile:updated", ({ id }) => {
+    const conversationAvatar = document.querySelector(`[data-user-id="${CSS.escape(id)}"] .avatar`);
+    if (activePeer?.id !== id && !conversationAvatar) return;
+    api(`/api/users/${encodeURIComponent(id)}`).then((profile) => {
+      if (activePeer?.id === id) {
+        activePeer.photo_url = profile.photo_url;
+        setAvatar(document.querySelector("#peer-avatar"), activePeer.nickname, profile.photo_url);
+      }
+      if (conversationAvatar) setAvatar(conversationAvatar, profile.nickname, profile.photo_url);
+    }).catch((error) => showToast(error.message));
   });
 }
 
@@ -157,8 +207,14 @@ function showAccountForm(form) {
 
 function storeAccount(nextAccount) {
   account = nextAccount;
-  localStorage.setItem(accountKey, JSON.stringify(account));
+  persistAccount();
   showApp();
+}
+
+function persistAccount() {
+  if (!account) return;
+  const { photo_url, ...storedAccount } = account;
+  localStorage.setItem(accountKey, JSON.stringify(storedAccount));
 }
 
 function isInstalled() {
@@ -228,9 +284,10 @@ async function loadConversations() {
       const button = document.createElement("button");
       button.type = "button";
       button.className = `conversation-item${activePeer?.id === peer.id ? " selected" : ""}`;
+      button.dataset.userId = peer.id;
       const avatar = document.createElement("span");
       avatar.className = "avatar";
-      avatar.textContent = initials(peer.nickname);
+      setAvatar(avatar, peer.nickname, peer.photo_url);
       const details = document.createElement("span");
       details.className = "conversation-details";
       const name = document.createElement("strong");
@@ -250,6 +307,86 @@ async function loadConversations() {
   }
 }
 
+async function loadGroups() {
+  try {
+    const groups = await api("/api/groups");
+    const list = document.querySelector("#group-list");
+    list.replaceChildren();
+    for (const group of groups) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = `conversation-item${activePeer?.id === group.id && activePeer.type === "group" ? " selected" : ""}`;
+      const avatar = document.createElement("span");
+      avatar.className = "avatar";
+      setAvatar(avatar, group.name, group.photo_url);
+      const details = document.createElement("span");
+      details.className = "conversation-details";
+      const name = document.createElement("strong");
+      name.textContent = group.name;
+      const count = document.createElement("span");
+      count.textContent = `${group.member_count} members`;
+      details.append(name, count);
+      button.append(avatar, details);
+      button.addEventListener("click", () => openPeer(group));
+      list.append(button);
+    }
+  } catch (error) {
+    showToast(error.message);
+  }
+}
+
+async function searchGroups() {
+  const query = document.querySelector("#group-search-input").value.trim();
+  const resultList = document.querySelector("#group-search-results");
+  setError("#group-search-error", "");
+  if (query.length < 2) {
+    resultList.replaceChildren();
+    resultList.classList.add("hidden");
+    return;
+  }
+  try {
+    const groups = await api(`/api/groups/search?name=${encodeURIComponent(query)}`);
+    resultList.replaceChildren();
+    resultList.classList.toggle("hidden", groups.length === 0);
+    for (const group of groups) {
+      const row = document.createElement("div");
+      row.className = "conversation-item";
+      const avatar = document.createElement("span");
+      avatar.className = "avatar";
+      setAvatar(avatar, group.name, group.photo_url);
+      const details = document.createElement("span");
+      details.className = "conversation-details";
+      const name = document.createElement("strong");
+      name.textContent = group.name;
+      const count = document.createElement("span");
+      count.textContent = `${group.member_count} members`;
+      details.append(name, count);
+      const action = document.createElement("button");
+      action.type = "button";
+      action.className = "button quiet";
+      action.textContent = group.is_member ? "Open" : "Join";
+      action.addEventListener("click", async () => {
+        try {
+          const joined = group.is_member
+            ? group
+            : await api(`/api/groups/${encodeURIComponent(group.id)}/join`, { method: "POST" });
+          joined.type = "group";
+          await openPeer(joined);
+          loadGroups();
+          searchGroups();
+        } catch (error) {
+          showToast(error.message);
+        }
+      });
+      row.append(avatar, details, action);
+      resultList.append(row);
+    }
+    if (!groups.length) setError("#group-search-error", "No groups found with that name.");
+  } catch (error) {
+    setError("#group-search-error", error.message);
+  }
+}
+
 async function openPeerById(id) {
   try {
     const peer = await api(`/api/users/${encodeURIComponent(id)}`);
@@ -260,28 +397,45 @@ async function openPeerById(id) {
 }
 
 async function openPeer(peer) {
-  if (peer.id === account.id) {
+  if ((peer.type || "user") === "user" && peer.id === account.id) {
     showToast("That is your own chat link.");
     return;
   }
-  activePeer = peer;
+  activePeer = { ...peer, type: peer.type || "user" };
   document.querySelector("#chat-empty").classList.add("hidden");
   document.querySelector("#active-chat").classList.remove("hidden");
-  document.querySelector("#peer-name").textContent = peer.nickname;
-  document.querySelector("#peer-avatar").textContent = initials(peer.nickname);
+  const displayName = activePeer.type === "group" ? activePeer.name : activePeer.nickname;
+  document.querySelector("#peer-name").textContent = displayName;
+  setAvatar(document.querySelector("#peer-avatar"), displayName, activePeer.photo_url);
+  document.querySelector("#peer-link").classList.toggle("hidden", activePeer.type === "group");
+  document.querySelector("#report-peer").classList.toggle("hidden", activePeer.type === "group");
+  const peerSubtitle = document.querySelector(".chat-peer-copy span");
+  peerSubtitle.replaceChildren();
+  const dot = document.createElement("i");
+  dot.className = "online-dot";
+  peerSubtitle.append(dot, document.createTextNode(activePeer.type === "group"
+    ? `${activePeer.member_count || "Group"} members · Group chat`
+    : "Noor Chat member"));
   document.querySelector("#peer-link").onclick = () => copyLink(peer.id);
+  document.querySelector("#message-input").placeholder = activePeer.type === "group"
+    ? `Message ${displayName}`
+    : "Write a message...";
   appShell.classList.add("mobile-chat-open");
-  await loadMessages(peer.id);
+  await loadMessages(peer.id, activePeer.type);
   loadConversations();
   document.querySelector("#message-input").focus();
-  if (location.pathname !== `/u/${peer.id}`) history.replaceState({}, "", `/u/${peer.id}`);
+  const chatPath = activePeer.type === "group" ? "/" : `/u/${peer.id}`;
+  if (location.pathname !== chatPath) history.replaceState({}, "", chatPath);
 }
 
-async function loadMessages(peerId) {
+async function loadMessages(peerId, type = "user") {
   const list = document.querySelector("#message-list");
+  for (const url of mediaObjectUrls) URL.revokeObjectURL(url);
+  mediaObjectUrls.clear();
   list.replaceChildren();
   try {
-    const messages = await api(`/api/conversations/${encodeURIComponent(peerId)}/messages`);
+    const path = type === "group" ? `/api/groups/${encodeURIComponent(peerId)}/messages` : `/api/conversations/${encodeURIComponent(peerId)}/messages`;
+    const messages = await api(path);
     for (const message of messages) appendMessage(message);
     list.scrollTop = list.scrollHeight;
   } catch (error) {
@@ -295,18 +449,52 @@ function appendMessage(message) {
   const wrapper = document.createElement("article");
   wrapper.className = `message ${message.sender_id === account.id ? "message-own" : "message-theirs"}`;
   wrapper.dataset.messageId = message.id;
+  if (message.group_id && message.sender_id !== account.id) {
+    const sender = document.createElement("span");
+    sender.className = "message-sender";
+    sender.textContent = message.sender_nickname || "Group member";
+    wrapper.append(sender);
+  }
   const text = document.createElement("p");
-  if (message.kind === "image" && message.media_url) {
-    const image = document.createElement("img");
-    image.className = "message-media";
-    image.src = message.media_url;
-    image.alt = "Shared image";
-    wrapper.append(image);
-  } else if (message.kind === "voice" && message.media_url) {
-    const audio = document.createElement("audio");
-    audio.controls = true;
-    audio.src = message.media_url;
-    wrapper.append(audio);
+  if (message.media_url && ["image", "voice", "video"].includes(message.kind)) {
+    const attachment = document.createElement("div");
+    attachment.className = "message-attachment";
+    let mediaElement;
+    if (message.kind === "image") {
+      mediaElement = document.createElement("img");
+      mediaElement.alt = "Shared image";
+      mediaElement.loading = "lazy";
+    } else if (message.kind === "video") {
+      mediaElement = document.createElement("video");
+      mediaElement.controls = true;
+      mediaElement.playsInline = true;
+      mediaElement.preload = "metadata";
+    } else {
+      mediaElement = document.createElement("audio");
+      mediaElement.controls = true;
+      mediaElement.preload = "none";
+    }
+    mediaElement.classList.add("message-media");
+    const download = document.createElement("a");
+    const extension = message.media_type?.split("/")[1]?.split(";")[0] || "bin";
+    download.download = `noor-chat-${message.kind}-${message.id}.${extension}`;
+    download.className = "media-download";
+    download.textContent = "↓ Download";
+    attachment.append(mediaElement, download);
+    wrapper.append(attachment);
+    apiMedia(message.media_url).then((url) => {
+      if (!wrapper.isConnected) {
+        URL.revokeObjectURL(url);
+        return;
+      }
+      mediaObjectUrls.add(url);
+      mediaElement.src = url;
+      download.href = url;
+    }).catch((error) => {
+      mediaElement.remove();
+      download.remove();
+      if (wrapper.isConnected) showToast(error.message);
+    });
   } else {
     text.textContent = message.body || "";
     wrapper.append(text);
@@ -455,7 +643,10 @@ document.querySelector("#message-form").addEventListener("submit", (event) => {
   const body = input.value.trim();
   if (!body || !activePeer) return;
   if (!socket?.connected) return showToast("Reconnecting… Please try again in a moment.");
-  socket.emit("message:send", { recipientId: activePeer.id, body }, (result) => {
+  const payload = activePeer.type === "group"
+    ? { groupId: activePeer.id, body }
+    : { recipientId: activePeer.id, body };
+  socket.emit("message:send", payload, (result) => {
     if (result?.error) return showToast(result.error);
     input.value = "";
     document.querySelector("#character-count").textContent = "";
@@ -482,6 +673,158 @@ document.querySelector("#back-to-list").addEventListener("click", () => {
 });
 
 document.querySelector("#search-input").addEventListener("input", () => setError("#search-error", ""));
+document.querySelector("#group-search-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  searchGroups();
+});
+document.querySelector("#group-search-input").addEventListener("input", () => {
+  setError("#group-search-error", "");
+  if (document.querySelector("#group-search-input").value.trim().length < 2) {
+    document.querySelector("#group-search-results").classList.add("hidden");
+  }
+});
+
+document.querySelector("#create-group-button").addEventListener("click", () => {
+  groupMembers = [];
+  document.querySelector("#create-group-form").reset();
+  document.querySelector("#group-member-list").replaceChildren();
+  setError("#group-member-error", "");
+  setError("#create-group-error", "");
+  document.querySelector("#create-group-dialog").showModal();
+});
+for (const id of ["close-group-dialog", "cancel-group-create"]) {
+  document.querySelector(`#${id}`).addEventListener("click", () => document.querySelector("#create-group-dialog").close());
+}
+document.querySelector("#add-group-member").addEventListener("click", async () => {
+  const input = document.querySelector("#group-member-search");
+  const username = input.value.trim();
+  setError("#group-member-error", "");
+  if (!username) return setError("#group-member-error", "Enter a username to add.");
+  try {
+    const member = await api(`/api/users/search/${encodeURIComponent(username)}`);
+    if (member.id === account.id) return setError("#group-member-error", "You are already included as the group creator.");
+    if (groupMembers.some(({ id }) => id === member.id)) return setError("#group-member-error", "That member is already selected.");
+    groupMembers.push(member);
+    const chip = document.createElement("span");
+    chip.className = "member-chip";
+    chip.dataset.memberId = member.id;
+    const name = document.createElement("span");
+    name.textContent = `@${member.username}`;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.setAttribute("aria-label", `Remove @${member.username}`);
+    remove.textContent = "×";
+    remove.addEventListener("click", () => {
+      groupMembers = groupMembers.filter(({ id }) => id !== member.id);
+      chip.remove();
+    });
+    chip.append(name, remove);
+    document.querySelector("#group-member-list").append(chip);
+    input.value = "";
+  } catch (error) {
+    setError("#group-member-error", error.message);
+  }
+});
+document.querySelector("#group-member-search").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    document.querySelector("#add-group-member").click();
+  }
+});
+document.querySelector("#create-group-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  setError("#create-group-error", "");
+  if (!groupMembers.length) return setError("#create-group-error", "Add at least one other member to create a group.");
+  const photo = document.querySelector("#group-photo-input").files?.[0];
+  if (!photo) return setError("#create-group-error", "Choose a group photo.");
+  if (!mediaTypesForKind("image").includes(photo.type) || photo.size > 2 * 1024 * 1024) {
+    return setError("#create-group-error", "Choose a supported image up to 2 MB.");
+  }
+  const button = event.currentTarget.querySelector("button[type=submit]");
+  button.disabled = true;
+  try {
+    const group = await api("/api/groups", {
+      method: "POST",
+      body: JSON.stringify({
+        name: document.querySelector("#group-name").value,
+        photoType: photo.type,
+        photoBase64: await fileToBase64(photo),
+        memberIds: groupMembers.map(({ id }) => id),
+      }),
+    });
+    document.querySelector("#create-group-dialog").close();
+    await openPeer(group);
+    loadGroups();
+    showToast("Your group is ready.");
+  } catch (error) {
+    setError("#create-group-error", error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+document.querySelector("#profile-photo-button").addEventListener("click", () => {
+  document.querySelector("#profile-photo-input").click();
+});
+document.querySelector("#change-photo").addEventListener("click", () => {
+  document.querySelector("#profile-photo-input").click();
+});
+document.querySelector("#profile-photo-input").addEventListener("change", async (event) => {
+  const photo = event.currentTarget.files?.[0];
+  event.currentTarget.value = "";
+  if (!photo) return;
+  if (!mediaTypesForKind("image").includes(photo.type) || photo.size > 2 * 1024 * 1024) {
+    return showToast("Choose a supported profile photo up to 2 MB.");
+  }
+  try {
+    const base64 = await fileToBase64(photo);
+    const result = await api("/api/me/photo", {
+      method: "PUT",
+      body: JSON.stringify({ mediaType: photo.type, base64 }),
+    });
+    account.photo_url = result.photo_url;
+    persistAccount();
+    setAvatar(document.querySelector("#profile-photo-button"), account.nickname, account.photo_url);
+    showToast("Profile photo updated.");
+  } catch (error) {
+    showToast(error.message);
+  }
+});
+
+document.querySelector("#report-peer").addEventListener("click", () => {
+  if (!activePeer || activePeer.type === "group") return;
+  reportingPeer = { ...activePeer };
+  document.querySelector("#report-description").textContent =
+    `Describe why you are reporting ${reportingPeer.nickname}. Include only relevant details.`;
+  document.querySelector("#report-details").value = "";
+  setError("#report-error", "");
+  document.querySelector("#report-dialog").showModal();
+});
+for (const id of ["close-report-dialog", "cancel-report"]) {
+  document.querySelector(`#${id}`).addEventListener("click", () => document.querySelector("#report-dialog").close());
+}
+document.querySelector("#report-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!reportingPeer) return;
+  const button = event.currentTarget.querySelector("button[type=submit]");
+  button.disabled = true;
+  setError("#report-error", "");
+  try {
+    await api("/api/reports", {
+      method: "POST",
+      body: JSON.stringify({
+        reportedUserId: reportingPeer.id,
+        body: document.querySelector("#report-details").value,
+      }),
+    });
+    document.querySelector("#report-dialog").close();
+    showToast("Report submitted to Noor Chat administrators.");
+  } catch (error) {
+    setError("#report-error", error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
 
 document.querySelector("#username").addEventListener("input", (event) => {
   clearTimeout(usernameCheckTimer);
@@ -510,89 +853,104 @@ document.querySelector("#username").addEventListener("input", (event) => {
   }, 350);
 });
 
-document.querySelector("#image-button").addEventListener("click", () => {
-  document.querySelector("#image-input").click();
-});
+async function uploadMedia(file, kind, target = activePeer) {
+  if (!file || !target) return;
+  const maxBytes = kind === "video" ? 10 * 1024 * 1024 : 2 * 1024 * 1024;
+  if (file.size === 0 || file.size > maxBytes) {
+    return showToast(`${kind === "video" ? "Videos" : kind === "image" ? "Images" : "Voice messages"} must be ${kind === "video" ? "10" : "2"} MB or smaller.`);
+  }
+  if (!mediaTypesForKind(kind).includes(file.type.split(";")[0])) {
+    return showToast("This media format is not supported.");
+  }
+  try {
+    const base64 = await fileToBase64(file);
+    const path = target.type === "group"
+      ? `/api/groups/${encodeURIComponent(target.id)}/media`
+      : `/api/conversations/${encodeURIComponent(target.id)}/media`;
+    await api(path, {
+      method: "POST",
+      body: JSON.stringify({ kind, mediaType: file.type.split(";")[0], base64 }),
+    });
+  } catch (error) {
+    showToast(error.message);
+  }
+}
 
-document.querySelector("#image-input").addEventListener("change", async (event) => {
-  const file = event.currentTarget.files?.[0];
-  event.currentTarget.value = "";
-  if (!file || !activePeer) return;
-  if (file.size > 2 * 1024 * 1024) return showToast("Images must be 2 MB or smaller.");
-  const reader = new FileReader();
-  reader.onload = async () => {
-    const base64 = String(reader.result).split(",")[1];
-    try {
-      await api(`/api/conversations/${encodeURIComponent(activePeer.id)}/media`, {
-        method: "POST",
-        body: JSON.stringify({ kind: "image", mediaType: file.type, base64 }),
-      });
-    } catch (error) {
-      showToast(error.message);
-    }
-  };
-  reader.readAsDataURL(file);
-});
+function mediaTypesForKind(kind) {
+  if (kind === "image") return ["image/jpeg", "image/png", "image/webp", "image/gif"];
+  if (kind === "video") return ["video/mp4", "video/webm"];
+  return ["audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/wav"];
+}
+
+document.querySelector("#image-button").addEventListener("click", () => document.querySelector("#image-input").click());
+document.querySelector("#video-button").addEventListener("click", () => document.querySelector("#video-input").click());
+for (const [inputId, kind] of [["image-input", "image"], ["video-input", "video"]]) {
+  document.querySelector(`#${inputId}`).addEventListener("change", async (event) => {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    await uploadMedia(file, kind);
+  });
+}
 
 document.querySelector("#voice-button").addEventListener("click", async (event) => {
   const button = event.currentTarget;
   if (mediaRecorder?.state === "recording") {
     mediaRecorder.stop();
     button.classList.remove("recording");
-    button.textContent = "●";
+    button.setAttribute("aria-pressed", "false");
+    button.title = "Record a voice message";
+    button.setAttribute("aria-label", "Record a voice message");
     return;
   }
-  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
-    return showToast("Voice recording is not supported by this browser.");
+  if (!activePeer) return showToast("Open a conversation before recording a voice message.");
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+    return showToast("Microphone recording needs a supported browser and a secure connection.");
   }
+  let stream;
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    mediaRecorder = new MediaRecorder(stream);
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    const mimeType = ["audio/webm;codecs=opus", "audio/ogg;codecs=opus", "audio/mp4"]
+      .find((type) => window.MediaRecorder.isTypeSupported?.(type));
+    mediaRecorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+    const recorder = mediaRecorder;
+    const target = { ...activePeer };
     voiceChunks = [];
-    mediaRecorder.addEventListener("dataavailable", (chunkEvent) => {
+    recorder.addEventListener("dataavailable", (chunkEvent) => {
       if (chunkEvent.data.size) voiceChunks.push(chunkEvent.data);
     });
-    mediaRecorder.addEventListener("stop", async () => {
-      stream.getTracks().forEach((track) => track.stop());
-      if (!activePeer) return;
-      const blob = new Blob(voiceChunks, { type: mediaRecorder.mimeType || "audio/webm" });
-      if (blob.size > 2 * 1024 * 1024) return showToast("Voice messages must be 2 MB or smaller.");
-      const reader = new FileReader();
-      reader.onload = async () => {
-        const base64 = String(reader.result).split(",")[1];
-        try {
-          await api(`/api/conversations/${encodeURIComponent(activePeer.id)}/media`, {
-            method: "POST",
-            body: JSON.stringify({ kind: "voice", mediaType: blob.type, base64 }),
-          });
-        } catch (error) {
-          showToast(error.message);
-        }
-      };
-      reader.readAsDataURL(blob);
+    recorder.addEventListener("error", () => {
+      stream?.getTracks().forEach((track) => track.stop());
+      mediaRecorder = null;
+      button.classList.remove("recording");
+      button.setAttribute("aria-pressed", "false");
+      showToast("The microphone could not record audio. Check the app's microphone permission.");
     });
-    mediaRecorder.start();
+    recorder.addEventListener("stop", async () => {
+      stream?.getTracks().forEach((track) => track.stop());
+      button.classList.remove("recording");
+      button.setAttribute("aria-pressed", "false");
+      button.title = "Record a voice message";
+      button.setAttribute("aria-label", "Record a voice message");
+      const blob = new Blob(voiceChunks, { type: recorder.mimeType || "audio/webm" });
+      mediaRecorder = null;
+      voiceChunks = [];
+      if (!blob.size) return showToast("No audio was captured. Try recording again.");
+      await uploadMedia(new Blob([blob], { type: blob.type.split(";")[0] }), "voice", target);
+    });
+    recorder.start();
     button.classList.add("recording");
-    button.textContent = "■";
-  } catch {
-    showToast("Microphone permission was not granted.");
-  }
-});
-
-document.querySelector("#report-peer").addEventListener("click", async () => {
-  if (!activePeer) return;
-  const body = window.prompt(
-    `Describe why you are reporting ${activePeer.nickname}. Include only relevant details.`,
-  );
-  if (body === null) return;
-  try {
-    await api("/api/reports", {
-      method: "POST",
-      body: JSON.stringify({ reportedUserId: activePeer.id, body }),
-    });
-    showToast("Report submitted to Noor Chat administrators.");
+    button.setAttribute("aria-pressed", "true");
+    button.title = "Recording… tap to stop and send";
+    button.setAttribute("aria-label", "Stop recording and send voice message");
+    showToast("Recording. Tap the microphone again to stop and send.");
   } catch (error) {
-    showToast(error.message);
+    stream?.getTracks().forEach((track) => track.stop());
+    const message = error.name === "NotAllowedError" || error.name === "SecurityError"
+      ? "Allow microphone access in your browser or app settings, then try again."
+      : error.name === "NotFoundError"
+        ? "No microphone was found on this device."
+        : "The microphone could not start. Check app permissions and try again.";
+    showToast(message);
   }
 });
 
@@ -632,7 +990,8 @@ if (account) {
     .then((profile) => {
       account.nickname = profile.nickname;
       account.username = profile.username;
-      localStorage.setItem(accountKey, JSON.stringify(account));
+      account.photo_url = profile.photo_url;
+      persistAccount();
       showApp();
     })
     .catch((error) => {

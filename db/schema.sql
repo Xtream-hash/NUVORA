@@ -131,6 +131,20 @@ CREATE TABLE IF NOT EXISTS native_inbox (
   CHECK (sender_id <> recipient_id)
 );
 
+ALTER TABLE native_inbox ADD COLUMN IF NOT EXISTS conversation_id UUID;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'native_inbox'::regclass
+      AND contype = 'p'
+      AND pg_get_constraintdef(oid) = 'PRIMARY KEY (id, recipient_id)'
+  ) THEN
+    ALTER TABLE native_inbox DROP CONSTRAINT IF EXISTS native_inbox_pkey;
+    ALTER TABLE native_inbox ADD CONSTRAINT native_inbox_pkey PRIMARY KEY (id, recipient_id);
+  END IF;
+END $$;
+
 CREATE INDEX IF NOT EXISTS messages_sender_recipient_created_idx
   ON messages (sender_id, recipient_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS messages_recipient_sender_created_idx

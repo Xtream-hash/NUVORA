@@ -72,6 +72,21 @@ export function validNativeEnvelope(value) {
     /^[A-Za-z0-9+/]+={0,2}$/.test(value.sender_signature);
 }
 
+export function validNativeGroupEnvelopes(groupId, entries) {
+  if (!validUserId(groupId) || !Array.isArray(entries) || entries.length < 1 || entries.length > 49) {
+    return false;
+  }
+  const recipients = new Set();
+  return entries.every((entry) => {
+    if (!entry || !validUserId(entry.recipientId) || recipients.has(entry.recipientId) ||
+        !validNativeEnvelope(entry.envelope) || entry.envelope.context_id !== groupId) {
+      return false;
+    }
+    recipients.add(entry.recipientId);
+    return true;
+  });
+}
+
 export function validNativePublicKey(value) {
   return typeof value === "string" && value.length >= 300 && value.length <= 4096 &&
     /^[A-Za-z0-9+/]+={0,2}$/.test(value);

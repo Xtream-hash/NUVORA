@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -89,6 +90,7 @@ import com.nuvora.app.data.GroupChat
 import com.nuvora.app.data.GroupSearchResponse
 import com.nuvora.app.data.LocalMessage
 import com.nuvora.app.data.NativeRepository
+import com.nuvora.app.data.NativeGroupMember
 import com.nuvora.app.data.NotificationItem
 import com.nuvora.app.data.SessionStore
 import com.nuvora.app.data.StoredSession
@@ -142,6 +144,8 @@ data class AppState(
     val contacts: List<UserProfile> = emptyList(),
     val messages: List<LocalMessage> = emptyList(),
     val groups: List<GroupChat> = emptyList(),
+    val activeGroup: GroupChat? = null,
+    val groupParticipants: List<NativeGroupMember> = emptyList(),
     val discoveredGroups: List<GroupSearchResponse> = emptyList(),
     val notifications: List<NotificationItem> = emptyList(),
     val contact: UserProfile? = null,
@@ -260,12 +264,37 @@ class AccountViewModel(private val context: Context) : ViewModel() {
         repo.markConversationRead(userId)
     }
 
+    fun openGroup(groupId: String) = perform {
+        val repo = requireRepository()
+        val group = repo.groups().firstOrNull { it.id == groupId }
+            ?: error("You are no longer a member of this group.")
+        val members = repo.groupMembers(groupId)
+        mutableState.value = mutableState.value.copy(
+            activeGroup = group,
+            groupParticipants = members,
+            contact = null,
+            contactKeyVerified = false,
+            messages = emptyList(),
+            error = null,
+        )
+        activeConversation = groupId
+        messageObserver?.cancel()
+        messageObserver = viewModelScope.launch {
+            repo.observeMessages(groupId).collect { messages ->
+                mutableState.value = mutableState.value.copy(messages = messages)
+            }
+        }
+        repo.markConversationRead(groupId)
+    }
+
     fun closeConversation() {
         activeConversation = null
         messageObserver?.cancel()
         mutableState.value = mutableState.value.copy(
             contact = null,
             contactKeyVerified = false,
+            activeGroup = null,
+            groupParticipants = emptyList(),
             messages = emptyList(),
         )
     }
@@ -273,6 +302,40 @@ class AccountViewModel(private val context: Context) : ViewModel() {
     fun sendMessage(userId: String, text: String) = perform {
         val notice = requireRepository().sendMessage(userId, text)
         mutableState.value = mutableState.value.copy(notice = notice, error = null)
+        syncOnce()
+    }
+
+    fun sendGroupMessage(groupId: String, text: String) = perform {
+        val notice = requireRepository().sendGroupMessage(
+            groupId,
+            text,
+            mutableState.value.groupParticipants,
+        )
+        mutableState.value = mutableState.value.copy(notice = notice, error = null)
+        syncOnce()
+    }
+
+    fun trustGroupMember(userId: String) = perform {
+        val trusted = requireRepository().trustContact(userId)
+        val fingerprint = trusted.publicKey?.let {
+            com.nuvora.app.data.NativeCrypto(state.value.session?.id ?: "").fingerprint(it)
+        }
+        mutableState.value = mutableState.value.copy(
+            groupParticipants = mutableState.value.groupParticipants.map { member ->
+                if (member.id == userId) {
+                    member.copy(
+                        publicKey = trusted.publicKey,
+                        encryptionFingerprint = fingerprint,
+                        verified = fingerprint != null &&
+                            trusted.trustedPublicKeyFingerprint == fingerprint,
+                    )
+                } else {
+                    member
+                }
+            },
+            notice = "Group member safety code pinned on this device.",
+            error = null,
+        )
         syncOnce()
     }
 
@@ -672,6 +735,7 @@ private fun NuvoraApp(viewModel: AccountViewModel) {
                 onOpenChat = { id, nickname ->
                     nav.navigate("chat/$id")
                 },
+                onOpenGroup = { id -> nav.navigate("group/$id") },
                 onCreateGroup = { nav.navigate("create-group") },
                 onProfile = { nav.navigate("profile") },
                 onNotifications = { viewModel.loadNotifications(); nav.navigate("notifications") },
@@ -692,6 +756,22 @@ private fun NuvoraApp(viewModel: AccountViewModel) {
                 onSend = { text -> viewModel.sendMessage(userId, text) },
                 onTrust = { viewModel.trustContact(userId) },
                 onRefresh = viewModel::refresh,
+            )
+        }
+        composable(
+            "group/{groupId}",
+            arguments = listOf(navArgument("groupId") { type = NavType.StringType }),
+        ) { entry ->
+            val groupId = entry.arguments?.getString("groupId").orEmpty()
+            LaunchedEffect(groupId) { viewModel.openGroup(groupId) }
+            GroupConversationScreen(
+                state = state,
+                onBack = {
+                    viewModel.closeConversation()
+                    nav.popBackStack()
+                },
+                onSend = { text -> viewModel.sendGroupMessage(groupId, text) },
+                onTrustMember = viewModel::trustGroupMember,
             )
         }
         composable("create-group") {
@@ -930,6 +1010,7 @@ private fun HomeHub(
     state: AppState,
     viewModel: AccountViewModel,
     onOpenChat: (String, String) -> Unit,
+    onOpenGroup: (String) -> Unit,
     onCreateGroup: () -> Unit,
     onProfile: () -> Unit,
     onNotifications: () -> Unit,
@@ -966,7 +1047,7 @@ private fun HomeHub(
                         onSearch = viewModel::loadContact,
                         onOpen = { user -> onOpenChat(user.id, user.nickname) },
                     )
-                    "Groups" -> GroupsPage(state, viewModel, onCreateGroup)
+                    "Groups" -> GroupsPage(state, viewModel, onCreateGroup, onOpenGroup)
                     "Channels" -> UnsupportedPage(
                         title = "Channels",
                         subtitle = "The connected Render backend does not currently expose channel APIs. No mock channels are shown.",
@@ -1099,7 +1180,12 @@ private fun ContactsPage(
 }
 
 @Composable
-private fun GroupsPage(state: AppState, viewModel: AccountViewModel, onCreate: () -> Unit) {
+private fun GroupsPage(
+    state: AppState,
+    viewModel: AccountViewModel,
+    onCreate: () -> Unit,
+    onOpenGroup: (String) -> Unit,
+) {
     var query by remember { mutableStateOf("") }
     Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1112,12 +1198,14 @@ private fun GroupsPage(state: AppState, viewModel: AccountViewModel, onCreate: (
         LazyColumn(Modifier.weight(1f), contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 10.dp)) {
             if (query.isBlank()) {
                 items(state.groups, key = { it.id }) { group ->
-                    GroupRow(group.name, group.memberCount, null, photoUrl = group.photoUrl) { }
+                    GroupRow(group.name, group.memberCount, true, photoUrl = group.photoUrl) {
+                        onOpenGroup(group.id)
+                    }
                 }
             } else {
                 items(state.discoveredGroups, key = { it.id }) { group ->
                     GroupRow(group.name, group.memberCount, group.isMember, photoUrl = group.photoUrl) {
-                        if (!group.isMember) viewModel.joinGroup(group.id)
+                        if (group.isMember) onOpenGroup(group.id) else viewModel.joinGroup(group.id)
                     }
                 }
             }
@@ -1302,6 +1390,135 @@ private fun ConversationScreen(
                         }
                     },
                     enabled = text.isNotBlank() && !state.busy && state.contactKeyVerified,
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet),
+                    modifier = Modifier.size(48.dp),
+                ) { Text("➤", color = IceWhite) }
+            }
+            Feedback(state)
+        }
+    }
+}
+
+@Composable
+private fun GroupConversationScreen(
+    state: AppState,
+    onBack: () -> Unit,
+    onSend: (String) -> Unit,
+    onTrustMember: (String) -> Unit,
+) {
+    var text by remember { mutableStateOf("") }
+    val currentUserId = state.session?.id
+    val recipients = state.groupParticipants.filterNot { it.id == currentUserId }
+    val canSend = recipients.isNotEmpty() && recipients.all { it.verified && it.publicKey != null }
+    PageBackground {
+        Column(
+            Modifier.fillMaxSize()
+                .padding(WindowInsets.navigationBars.asPaddingValues())
+                .padding(WindowInsets.ime.asPaddingValues()),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(onClick = onBack) { Text("‹", color = IceWhite, fontSize = 26.sp) }
+                PhotoAvatar(state.activeGroup?.name ?: "Group", state.activeGroup?.photoUrl, 40.dp)
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(state.activeGroup?.name ?: "Group conversation", color = IceWhite, fontWeight = FontWeight.SemiBold)
+                    Text("${state.activeGroup?.memberCount ?: state.groupParticipants.size} members · encrypted text", color = SecondaryText, fontSize = 11.sp)
+                }
+            }
+            HorizontalDivider(color = Color(0xFF1D2A4E))
+            LazyRow(
+                Modifier.fillMaxWidth().height(174.dp),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(state.groupParticipants, key = { it.id }) { member ->
+                    Column(
+                        Modifier.width(284.dp)
+                            .background(Panel.copy(alpha = 0.94f), RoundedCornerShape(18.dp))
+                            .padding(12.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(member.nickname, color = IceWhite, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            PresenceLabel(member.online, member.lastSeenAt, compact = true)
+                        }
+                        Text("@${member.username}", color = SecondaryText, fontSize = 10.sp)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            when {
+                                member.encryptionFingerprint == null -> "Encryption key not registered"
+                                member.verified -> "Safety code pinned on this device"
+                                else -> member.encryptionFingerprint.chunked(4).joinToString(" ")
+                            },
+                            color = if (member.verified) OnlineGreen else SecondaryText,
+                            fontSize = 9.sp,
+                            lineHeight = 12.sp,
+                        )
+                        if (member.id != currentUserId && !member.verified && member.encryptionFingerprint != null) {
+                            Spacer(Modifier.height(5.dp))
+                            Text(
+                                "Compare with this member over a separate trusted channel before confirming.",
+                                color = SecondaryText,
+                                fontSize = 9.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            TextButton(
+                                onClick = { onTrustMember(member.id) },
+                                enabled = !state.busy,
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 2.dp, vertical = 0.dp),
+                            ) { Text("I compared this code", color = ElectricBlue, fontSize = 10.sp) }
+                        }
+                    }
+                }
+            }
+            if (state.messages.isEmpty()) {
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Text("Encrypted group messages appear here after members verify one another.", color = SecondaryText, fontSize = 12.sp)
+                }
+            } else {
+                LazyColumn(
+                    Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(9.dp),
+                ) {
+                    items(state.messages, key = { it.id }) { message -> MessageBubble(message) }
+                }
+            }
+            state.notice?.let {
+                Text(it, color = SecondaryText, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 15.dp, vertical = 4.dp))
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { if (it.length <= 2000) text = it },
+                    modifier = Modifier.weight(1f),
+                    placeholder = {
+                        Text(
+                            if (canSend) "Message the group…" else "Verify every member to send",
+                            color = SecondaryText,
+                        )
+                    },
+                    shape = RoundedCornerShape(24.dp),
+                    colors = fieldColors(),
+                    maxLines = 4,
+                )
+                Spacer(Modifier.width(8.dp))
+                Button(
+                    onClick = {
+                        val outgoing = text
+                        if (outgoing.isNotBlank()) {
+                            onSend(outgoing)
+                            text = ""
+                        }
+                    },
+                    enabled = text.isNotBlank() && !state.busy && canSend,
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet),
                     modifier = Modifier.size(48.dp),
@@ -1548,7 +1765,7 @@ private fun GroupRow(
     onClick: () -> Unit,
 ) {
     Row(
-        Modifier.fillMaxWidth().clickable(enabled = isMember == false) { onClick() }
+        Modifier.fillMaxWidth().clickable(enabled = isMember != null) { onClick() }
             .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

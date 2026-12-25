@@ -41,9 +41,9 @@ Open the HTTPS site in Chrome. If the browser offers native installation, Noor C
 
 ## Android app
 
-The `android/` project is a standalone Kotlin/Jetpack Compose application with application ID `com.nuvora.app`; it has no WebView. Implemented native screens include welcome, registration, sign-in, recovery, chats, direct conversations, contacts, group discovery/create/join, profile photo, settings/privacy, notifications, channels/calls status, and navigation. Native text messaging uses the encrypted temporary inbox APIs, local Room history, delivery/read ticks, presence heartbeats, and WorkManager synchronization.
+The `android/` project is a standalone Kotlin/Jetpack Compose application with application ID `com.nuvora.app`; it has no WebView. Implemented native screens include welcome, registration, sign-in, recovery, chats, direct conversations, contacts, group discovery/create/join, encrypted group text conversations, profile photo, settings/privacy, notifications, channels/calls status, and navigation. Native messaging uses the encrypted temporary inbox APIs, local Room history, delivery/read ticks, presence heartbeats, and WorkManager synchronization.
 
-Channels and calling are not supported by the existing backend; their native screens state this rather than simulating features. Native groups can be discovered, joined, and created, but encrypted group messaging, attachments, and FCM push delivery are not implemented. Foreground synchronization polls the HTTPS API; no native WebSocket service is currently exposed. The GitHub Actions workflow builds a debug APK on pushes to `main` and on manual dispatch, uploading it as `nuvora-native-android`. Download the APK from a successful workflow run's **Artifacts** section.
+Native group text is encrypted separately to each current member and stored only in the temporary inbox until each recipient saves it locally; each recipient key must be safety-code verified first. Existing browser/group history remains plaintext and is not imported into native chats. Native group media, channels, calling, and FCM push delivery are not implemented; channels and calling screens state their availability rather than simulating features. Foreground synchronization polls the HTTPS API; no native WebSocket service is currently exposed. The GitHub Actions workflow builds a debug APK on pushes to `main` and on manual dispatch, uploading it as `nuvora-native-android`. Download the APK from a successful workflow run's **Artifacts** section.
 
 For a signed release build, configure GitHub repository Actions secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEYSTORE_PASSWORD`, and `ANDROID_KEY_PASSWORD`. Generate and store the signing keystore securely outside the repository. Without these secrets, the workflow intentionally produces only the debug APK.
 
@@ -51,7 +51,7 @@ For a signed release build, configure GitHub repository Actions secrets `ANDROID
 
 - Express serves the PWA and JSON APIs.
 - Socket.IO provides live message delivery.
-- PostgreSQL stores existing accounts, profile photos, groups/memberships, legacy messages, and notifications. Native pending encrypted envelopes are added in a separate table; schema startup only adds tables/columns/indexes and does not drop or rewrite the existing message data.
+- PostgreSQL stores existing accounts, profile photos, groups/memberships, legacy messages, and notifications. Native pending encrypted envelopes share a separate inbox table; schema startup adds the native conversation metadata and adjusts that inbox's key while leaving existing accounts and legacy message records untouched.
 - The native Android app uses Kotlin, Jetpack Compose, Retrofit/OkHttp, DataStore, Room, and WorkManager.
 - The admin dashboard is at `/adminxtream`; it requires the configured phone, email, and key and uses an HttpOnly one-hour session cookie.
 - The service worker caches only the app shell, not API responses or messages.

@@ -55,6 +55,7 @@ data class UserProfile(
     val online: Boolean? = null,
     @SerializedName("last_seen_at") val lastSeenAt: String? = null,
     val encryptionFingerprint: String? = null,
+    @SerializedName("native_key_registered") val nativeKeyRegistered: Boolean = false,
 )
 
 data class Conversation(
@@ -74,6 +75,7 @@ data class NativeEnvelope(
     val iv: String,
     val ciphertext: String,
     @SerializedName("sender_signature") val senderSignature: String,
+    @SerializedName("context_id") val contextId: String? = null,
 )
 
 data class QueuedMessage(
@@ -87,7 +89,11 @@ data class InboxItem(
     @SerializedName("sender_id") val senderId: String,
     @SerializedName("encrypted_envelope") val envelope: NativeEnvelope,
     @SerializedName("created_at") val createdAt: String,
+    @SerializedName("conversation_id") val conversationId: String? = null,
 )
+
+data class GroupRecipientEnvelope(val recipientId: String, val envelope: NativeEnvelope)
+data class GroupQueuedMessage(val messageId: String, val envelopes: List<GroupRecipientEnvelope>)
 
 data class DeliveryReceipt(
     @SerializedName("message_id") val messageId: String,
@@ -203,6 +209,13 @@ interface MessagingApi {
         @Body message: QueuedMessage,
     ): Map<String, String>
 
+    @POST("api/native/groups/{groupId}/messages")
+    suspend fun sendEncryptedGroupMessage(
+        @Header("Authorization") authorization: String,
+        @Path("groupId") groupId: String,
+        @Body message: GroupQueuedMessage,
+    ): Map<String, String>
+
     @GET("api/native/inbox")
     suspend fun inbox(@Header("Authorization") authorization: String): List<InboxItem>
 
@@ -253,6 +266,12 @@ interface MessagingApi {
         @Header("Authorization") authorization: String,
         @Path("groupId") groupId: String,
     ): GroupChat
+
+    @GET("api/groups/{groupId}/members")
+    suspend fun groupMembers(
+        @Header("Authorization") authorization: String,
+        @Path("groupId") groupId: String,
+    ): List<UserProfile>
 
     @POST("api/groups")
     suspend fun createGroup(

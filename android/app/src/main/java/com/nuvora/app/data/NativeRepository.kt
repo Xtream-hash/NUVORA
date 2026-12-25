@@ -10,6 +10,18 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import retrofit2.HttpException
 
+data class NativeGroupMember(
+    val id: String,
+    val username: String,
+    val nickname: String,
+    val photoUrl: String?,
+    val online: Boolean?,
+    val lastSeenAt: String?,
+    val publicKey: String?,
+    val encryptionFingerprint: String?,
+    val verified: Boolean,
+)
+
 data class LocalMessage(
     val id: String,
     val conversationId: String,
@@ -186,6 +198,54 @@ class NativeRepository(
         }
     }
 
+    suspend fun sendGroupMessage(
+        groupId: String,
+        text: String,
+        members: List<NativeGroupMember>,
+    ): String {
+        val trimmed = text.trim()
+        require(trimmed.isNotEmpty() && trimmed.length <= 2000) {
+            "Messages must contain 1–2,000 characters."
+        }
+        val recipients = members.filterNot { it.id == account.id }
+        require(recipients.isNotEmpty()) { "This group has no other active members." }
+        val messageId = UUID.randomUUID().toString()
+        val envelopes = recipients.map { member ->
+            val publicKey = member.publicKey
+                ?: error("@${member.username} has not registered a native encryption key.")
+            require(member.verified) {
+                "Compare and verify @${member.username}'s safety code before sending to this group."
+            }
+            GroupRecipientEnvelope(
+                recipientId = member.id,
+                envelope = crypto.encryptFor(publicKey, messageId, member.id, trimmed, groupId),
+            )
+        }
+        val queued = GroupQueuedMessage(messageId, envelopes)
+        dao.saveMessage(
+            NativeMessageEntity(
+                id = messageId,
+                accountId = account.id,
+                conversationId = groupId,
+                senderId = account.id,
+                bodyCiphertext = crypto.protectLocal(trimmed),
+                createdAt = System.currentTimeMillis(),
+                direction = "outgoing",
+                status = "queued",
+                envelopeJson = gson.toJson(queued),
+                conversationType = "group",
+            ),
+        )
+        return try {
+            api.sendEncryptedGroupMessage(authorization, groupId, queued)
+            dao.updateStatus(account.id, messageId, "sent")
+            "Encrypted group message sent. Delivery is pending."
+        } catch (error: Exception) {
+            if (error is HttpException && error.code() !in 500..599) throw error
+            "Saved on this device. It will retry when the connection returns."
+        }
+    }
+
     suspend fun syncInbox() {
         for (pending in api.inbox(authorization)) {
             val sender = try {
@@ -215,18 +275,26 @@ class NativeRepository(
                     "An encrypted message is waiting. Compare and verify the sender's safety code in their conversation first.",
                 )
             }
-            val body = crypto.decrypt(pending.envelope, pending.id, account.id, senderKey)
+            val conversationId = pending.conversationId ?: pending.senderId
+            val body = crypto.decrypt(
+                pending.envelope,
+                pending.id,
+                account.id,
+                senderKey,
+                contextId = pending.conversationId,
+            )
             dao.saveMessage(
                 NativeMessageEntity(
                     id = pending.id,
                     accountId = account.id,
-                    conversationId = pending.senderId,
+                    conversationId = conversationId,
                     senderId = pending.senderId,
                     bodyCiphertext = crypto.protectLocal(body),
                     createdAt = parseTimestamp(pending.createdAt),
                     direction = "incoming",
                     status = "delivered",
                     envelopeJson = null,
+                    conversationType = if (pending.conversationId == null) "direct" else "group",
                 ),
             )
             api.markDelivered(authorization, pending.id)
@@ -254,6 +322,30 @@ class NativeRepository(
 
     suspend fun retryOutbox() {
         for (message in dao.queuedMessages(account.id)) {
+            if (message.conversationType == "group") {
+                val queued = try {
+                    gson.fromJson(message.envelopeJson, GroupQueuedMessage::class.java)
+                } catch (_: Exception) {
+                    error("A queued group message could not be read from the local cache.")
+                }
+                val members = groupMembers(message.conversationId)
+                val currentRecipients = members.filterNot { it.id == account.id }
+                if (currentRecipients.size != queued.envelopes.size ||
+                    currentRecipients.any { member ->
+                        !member.verified || queued.envelopes.none { it.recipientId == member.id }
+                    }) {
+                    continue
+                }
+                try {
+                    api.sendEncryptedGroupMessage(authorization, message.conversationId, queued)
+                    dao.updateStatus(account.id, message.id, "sent")
+                } catch (error: HttpException) {
+                    if (error.code() !in 500..599 && error.code() != 409) throw error
+                } catch (_: java.io.IOException) {
+                    return
+                }
+                continue
+            }
             val recipient = try {
                 loadContact(message.conversationId)
             } catch (error: IllegalStateException) {
@@ -290,6 +382,24 @@ class NativeRepository(
         api.updatePrivacySettings(authorization, PrivacySettingsUpdate(showLastSeen))
 
     suspend fun groups(): List<GroupChat> = api.groups(authorization)
+
+    suspend fun groupMembers(groupId: String): List<NativeGroupMember> =
+        api.groupMembers(authorization, groupId).map { profile ->
+            val contact = loadContact(profile.id)
+            val fingerprint = contact.publicKey?.let(crypto::fingerprint)
+            NativeGroupMember(
+                id = profile.id,
+                username = profile.username,
+                nickname = profile.nickname,
+                photoUrl = profile.photoUrl,
+                online = profile.online,
+                lastSeenAt = profile.lastSeenAt,
+                publicKey = contact.publicKey,
+                encryptionFingerprint = fingerprint,
+                verified = profile.id == account.id ||
+                    (fingerprint != null && contact.trustedPublicKeyFingerprint == fingerprint),
+            )
+        }
 
     suspend fun searchGroups(query: String): List<GroupSearchResponse> =
         api.searchGroups(authorization, query)

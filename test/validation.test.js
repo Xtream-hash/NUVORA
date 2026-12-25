@@ -7,6 +7,7 @@ import {
   validPassword,
   validMessage,
   validNativeEnvelope,
+  validNativeGroupEnvelopes,
   validNativePublicKey,
   validNickname,
   validReport,
@@ -80,6 +81,35 @@ test("native encrypted envelope validation rejects plaintext and malformed field
   assert.equal(validNativeEnvelope({ ...envelope, iv: "short" }), false);
   assert.equal(validNativeEnvelope({ ...envelope, ciphertext: "contains spaces " }), false);
   assert.equal(validNativeEnvelope("message text"), false);
+});
+
+test("native group envelope validation requires unique members and matching group context", () => {
+  const groupId = "8d147d4e-6593-4c0d-944d-415579cc3f10";
+  const recipientId = "e2acdcb3-bf64-46cb-9b49-e2a2de9a0957";
+  const envelope = {
+    version: 1,
+    algorithm: "RSA-OAEP-256+A256GCM",
+    context_id: groupId,
+    key: "A".repeat(342),
+    iv: "A".repeat(16),
+    ciphertext: "A".repeat(24),
+    sender_signature: "A".repeat(342),
+  };
+  assert.equal(validNativeGroupEnvelopes(groupId, [{ recipientId, envelope }]), true);
+  assert.equal(
+    validNativeGroupEnvelopes(groupId, [
+      { recipientId, envelope },
+      { recipientId, envelope },
+    ]),
+    false,
+  );
+  assert.equal(
+    validNativeGroupEnvelopes(groupId, [{
+      recipientId,
+      envelope: { ...envelope, context_id: "a5e69d5d-78c4-4e77-8f08-6b7457ef33e8" },
+    }]),
+    false,
+  );
 });
 
 test("native public key validation enforces bounded base64 data", () => {

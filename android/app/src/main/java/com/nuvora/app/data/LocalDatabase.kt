@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
+import androidx.room.ColumnInfo
 import androidx.room.Insert
 import androidx.room.migration.Migration
 import androidx.room.OnConflictStrategy
@@ -25,6 +26,7 @@ data class NativeMessageEntity(
     val direction: String,
     val status: String,
     val envelopeJson: String?,
+    @ColumnInfo(defaultValue = "'direct'") val conversationType: String = "direct",
 )
 
 @Entity(tableName = "native_contacts", primaryKeys = ["accountId", "id"])
@@ -86,7 +88,7 @@ interface NativeDao {
 
 @Database(
     entities = [NativeMessageEntity::class, NativeContactEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class NuvoraDatabase : RoomDatabase() {
@@ -104,6 +106,7 @@ abstract class NuvoraDatabase : RoomDatabase() {
                     "nuvora-native.db",
                 )
                     .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_2_3)
                     .build()
                     .also { instance = it }
             }
@@ -113,6 +116,14 @@ abstract class NuvoraDatabase : RoomDatabase() {
                 database.execSQL(
                     "ALTER TABLE native_contacts ADD COLUMN trustedPublicKeyFingerprint TEXT",
                 )
+            }
+
+            private val MIGRATION_2_3 = object : Migration(2, 3) {
+                override fun migrate(database: SupportSQLiteDatabase) {
+                    database.execSQL(
+                        "ALTER TABLE native_messages ADD COLUMN conversationType TEXT NOT NULL DEFAULT 'direct'",
+                    )
+                }
             }
         }
     }

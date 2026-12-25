@@ -44,7 +44,13 @@ class NativeCrypto(private val accountId: String) {
         return Base64.encodeToString(store.getCertificate(rsaAlias).publicKey.encoded, Base64.NO_WRAP)
     }
 
-    fun encryptFor(publicKey: String, messageId: String, recipientId: String, plaintext: String): NativeEnvelope {
+    fun encryptFor(
+        publicKey: String,
+        messageId: String,
+        recipientId: String,
+        plaintext: String,
+        contextId: String? = null,
+    ): NativeEnvelope {
         val remoteKey = KeyFactory.getInstance("RSA").generatePublic(
             X509EncodedKeySpec(Base64.decode(publicKey, Base64.NO_WRAP)),
         )
@@ -65,6 +71,7 @@ class NativeCrypto(private val accountId: String) {
             iv = Base64.encodeToString(iv, Base64.NO_WRAP),
             ciphertext = Base64.encodeToString(encryptedContent, Base64.NO_WRAP),
             senderSignature = "",
+            contextId = contextId,
         )
         val signer = Signature.getInstance("SHA256withRSA")
         signer.initSign(privateKey())
@@ -77,13 +84,23 @@ class NativeCrypto(private val accountId: String) {
         messageId: String,
         recipientId: String,
         senderPublicKey: String,
+        contextId: String? = null,
     ): String {
         val publicKey = KeyFactory.getInstance("RSA").generatePublic(
             X509EncodedKeySpec(Base64.decode(senderPublicKey, Base64.NO_WRAP)),
         )
         val verifier = Signature.getInstance("SHA256withRSA")
         verifier.initVerify(publicKey)
-        verifier.update(signaturePayload(messageId, recipientId, envelope.copy(senderSignature = "")))
+        if (envelope.contextId != contextId) {
+            throw SecurityException("The encrypted message belongs to a different conversation.")
+        }
+        verifier.update(
+            signaturePayload(
+                messageId,
+                recipientId,
+                envelope.copy(senderSignature = ""),
+            ),
+        )
         if (!verifier.verify(Base64.decode(envelope.senderSignature, Base64.NO_WRAP))) {
             throw SecurityException("Message signature verification failed; it was not saved or acknowledged.")
         }
@@ -146,16 +163,30 @@ class NativeCrypto(private val accountId: String) {
             ?: error("This device does not have the private key for this message.")
 
     private fun signaturePayload(messageId: String, recipientId: String, envelope: NativeEnvelope): ByteArray =
-        listOf(
-            "NUVORA-ENVELOPE-1",
-            messageId,
-            recipientId,
-            envelope.version.toString(),
-            envelope.algorithm,
-            envelope.key,
-            envelope.iv,
-            envelope.ciphertext,
-        ).joinToString("\n").toByteArray(Charsets.UTF_8)
+        (if (envelope.contextId == null) {
+            listOf(
+                "NUVORA-ENVELOPE-1",
+                messageId,
+                recipientId,
+                envelope.version.toString(),
+                envelope.algorithm,
+                envelope.key,
+                envelope.iv,
+                envelope.ciphertext,
+            )
+        } else {
+            listOf(
+                "NUVORA-GROUP-ENVELOPE-1",
+                envelope.contextId,
+                messageId,
+                recipientId,
+                envelope.version.toString(),
+                envelope.algorithm,
+                envelope.key,
+                envelope.iv,
+                envelope.ciphertext,
+            )
+        }).joinToString("\n").toByteArray(Charsets.UTF_8)
 
     private fun keyStore(): KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 }

@@ -13,6 +13,7 @@ import {
   validGroupName,
   validMessage,
   validNativeEnvelope,
+  validNativeGroupEnvelopes,
   validNativePublicKey,
   validNickname,
   validPassword,
@@ -619,7 +620,7 @@ app.get("/api/native/users/:userId/key", requireUser, async (req, res, next) => 
 app.post("/api/native/messages", requireUser, async (req, res, next) => {
   const { messageId, recipientId, envelope } = req.body || {};
   if (!validUserId(messageId) || !validUserId(recipientId) ||
-      recipientId === req.user.id || !validNativeEnvelope(envelope)) {
+      recipientId === req.user.id || !validNativeEnvelope(envelope) || envelope.context_id != null) {
     return res.status(400).json({ error: "A valid recipient and encrypted message envelope are required." });
   }
   if (!allowAttempt(nativeMessageAttempts, req.user.id, 60, 60 * 1000)) {
@@ -649,9 +650,9 @@ app.post("/api/native/messages", requireUser, async (req, res, next) => {
     const { rows } = await pool.query(
       `INSERT INTO native_inbox (id, sender_id, recipient_id, encrypted_envelope)
        VALUES ($1, $2, $3, $4::jsonb)
-       ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id
+       ON CONFLICT (id, recipient_id) DO UPDATE SET id = EXCLUDED.id
          WHERE native_inbox.sender_id = EXCLUDED.sender_id
-           AND native_inbox.recipient_id = EXCLUDED.recipient_id
+           AND native_inbox.conversation_id IS NULL
        RETURNING id, created_at,
          CASE WHEN encrypted_envelope IS NULL THEN 'delivered' ELSE 'queued' END AS status`,
       [messageId, req.user.id, recipientId, JSON.stringify(envelope)],
@@ -667,11 +668,89 @@ app.post("/api/native/messages", requireUser, async (req, res, next) => {
   }
 });
 
+app.post("/api/native/groups/:groupId/messages", requireUser, async (req, res, next) => {
+  const { groupId } = req.params;
+  const { messageId, envelopes } = req.body || {};
+  if (!validUserId(groupId) || !validUserId(messageId) ||
+      !validNativeGroupEnvelopes(groupId, envelopes) ||
+      envelopes.some(({ envelope }) => Buffer.byteLength(JSON.stringify(envelope)) > 64 * 1024)) {
+    return res.status(400).json({ error: "A valid group and recipient-specific encrypted envelopes are required." });
+  }
+  if (!allowAttempt(nativeMessageAttempts, req.user.id, 60, 60 * 1000)) {
+    return res.status(429).json({ error: "Too many messages. Please wait before sending more." });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows: members } = await client.query(
+      `SELECT gm.user_id, u.native_public_key
+       FROM group_members gm
+       JOIN users u ON u.id = gm.user_id AND u.banned = FALSE
+       WHERE gm.group_id = $1
+       FOR SHARE OF gm, u`,
+      [groupId],
+    );
+    if (!members.some(({ user_id }) => user_id === req.user.id)) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ error: "Join this group before sending encrypted messages." });
+    }
+    const recipients = members.filter(({ user_id }) => user_id !== req.user.id);
+    if (recipients.length < 1 || recipients.length !== envelopes.length) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "Refresh the group member list and retry the message." });
+    }
+    const envelopeByRecipient = new Map(envelopes.map((entry) => [entry.recipientId, entry.envelope]));
+    if (recipients.some(({ user_id, native_public_key }) =>
+      !native_public_key || !envelopeByRecipient.has(user_id))) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "Every group member needs a registered native encryption key." });
+    }
+
+    const recipientIds = recipients.map(({ user_id }) => user_id);
+    const { rows: usage } = await client.query(
+      `SELECT recipient_id, COALESCE(SUM(pg_column_size(encrypted_envelope)), 0)::bigint AS pending_bytes
+       FROM native_inbox
+       WHERE recipient_id = ANY($1::uuid[]) AND encrypted_envelope IS NOT NULL AND expires_at > NOW()
+       GROUP BY recipient_id`,
+      [recipientIds],
+    );
+    const pendingByRecipient = new Map(usage.map((row) => [row.recipient_id, Number(row.pending_bytes)]));
+    for (const recipientId of recipientIds) {
+      const envelope = envelopeByRecipient.get(recipientId);
+      if ((pendingByRecipient.get(recipientId) || 0) + Buffer.byteLength(JSON.stringify(envelope)) > 32 * 1024 * 1024) {
+        await client.query("ROLLBACK");
+        return res.status(429).json({ error: "A group member's offline inbox is full. Try again later." });
+      }
+      const { rows } = await client.query(
+        `INSERT INTO native_inbox (id, sender_id, recipient_id, conversation_id, encrypted_envelope)
+         VALUES ($1, $2, $3, $4, $5::jsonb)
+         ON CONFLICT (id, recipient_id) DO UPDATE SET id = EXCLUDED.id
+           WHERE native_inbox.sender_id = EXCLUDED.sender_id
+             AND native_inbox.conversation_id = EXCLUDED.conversation_id
+         RETURNING id`,
+        [messageId, req.user.id, recipientId, groupId, JSON.stringify(envelope)],
+      );
+      if (!rows[0]) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ error: "That message ID has already been used." });
+      }
+    }
+    await client.query("COMMIT");
+    res.status(202).json({ id: messageId, status: "queued" });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    next(error);
+  } finally {
+    client.release();
+  }
+});
+
 app.get("/api/native/inbox", requireUser, async (req, res, next) => {
   try {
     await pool.query("DELETE FROM native_inbox WHERE expires_at <= NOW()");
     const { rows } = await pool.query(
-      `SELECT id, sender_id, encrypted_envelope, created_at
+      `SELECT id, sender_id, conversation_id, encrypted_envelope, created_at
        FROM native_inbox
        WHERE recipient_id = $1 AND encrypted_envelope IS NOT NULL AND expires_at > NOW()
        ORDER BY created_at
@@ -731,14 +810,16 @@ app.post("/api/native/messages/:messageId/read", requireUser, async (req, res, n
 app.get("/api/native/receipts", requireUser, async (req, res, next) => {
   try {
     const { rows } = await pool.query(
-      `SELECT id AS message_id, recipient_id,
-              CASE WHEN read_at IS NOT NULL THEN 'read' ELSE 'delivered' END AS status,
-              COALESCE(read_at, delivered_at) AS at
+      `SELECT id AS message_id, MIN(recipient_id::text)::uuid AS recipient_id,
+              CASE WHEN BOOL_AND(read_at IS NOT NULL) THEN 'read' ELSE 'delivered' END AS status,
+              MAX(COALESCE(read_at, delivered_at)) AS at
        FROM native_inbox
-       WHERE sender_id = $1 AND
-         ((delivered_at IS NOT NULL AND NOT sender_saw_delivery)
-           OR (read_at IS NOT NULL AND NOT sender_saw_read))
-       ORDER BY created_at`,
+       WHERE sender_id = $1
+       GROUP BY id
+       HAVING BOOL_AND(delivered_at IS NOT NULL)
+         AND (BOOL_OR(delivered_at IS NOT NULL AND NOT sender_saw_delivery)
+           OR BOOL_OR(read_at IS NOT NULL AND NOT sender_saw_read))
+       ORDER BY MAX(created_at)`,
       [req.user.id],
     );
     res.json(rows);
@@ -773,14 +854,18 @@ app.get("/api/groups", requireUser, async (req, res, next) => {
       `SELECT g.id, g.name, g.owner_id,
               encode(g.photo_data, 'base64') AS photo_base64,
               g.photo_type AS media_type, COUNT(DISTINCT gm_all.user_id)::int AS member_count,
-              MAX(m.created_at) AS last_message_at
+              GREATEST(
+                MAX(m.created_at),
+                (SELECT MAX(ni.created_at) FROM native_inbox ni
+                 WHERE ni.conversation_id = g.id AND ni.expires_at > NOW())
+              ) AS last_message_at
        FROM group_members mine
        JOIN chat_groups g ON g.id = mine.group_id
        JOIN group_members gm_all ON gm_all.group_id = g.id
        LEFT JOIN group_messages m ON m.group_id = g.id
        WHERE mine.user_id = $1
        GROUP BY g.id, g.name, g.owner_id, g.photo_data, g.photo_type, g.created_at
-       ORDER BY COALESCE(MAX(m.created_at), g.created_at) DESC`,
+       ORDER BY last_message_at DESC NULLS LAST, g.created_at DESC`,
       [req.user.id],
     );
     res.json(rows.map((row) => ({
@@ -929,6 +1014,45 @@ app.post("/api/groups/:groupId/join", requireUser, async (req, res, next) => {
   }
 });
 
+app.get("/api/groups/:groupId/members", requireUser, async (req, res, next) => {
+  const { groupId } = req.params;
+  if (!validUserId(groupId)) return res.status(400).json({ error: "Choose a valid group." });
+  try {
+    const { rows } = await pool.query(
+      `SELECT u.id, u.username, u.nickname, u.profile_photo_type AS media_type,
+              encode(u.profile_photo_data, 'base64') AS photo_base64,
+              CASE WHEN u.show_last_seen THEN u.last_seen_at > NOW() - INTERVAL '90 seconds' END AS online,
+              CASE WHEN u.show_last_seen THEN u.last_seen_at ELSE NULL END AS last_seen_at,
+              (u.native_public_key IS NOT NULL) AS native_key_registered
+       FROM group_members gm
+       JOIN users u ON u.id = gm.user_id AND u.banned = FALSE
+       WHERE gm.group_id = $1 AND EXISTS (
+         SELECT 1 FROM group_members self
+         WHERE self.group_id = gm.group_id AND self.user_id = $2
+       )
+       ORDER BY gm.joined_at, u.nickname`,
+      [groupId, req.user.id],
+    );
+    if (!rows.length) {
+      const { rows: group } = await pool.query("SELECT 1 FROM chat_groups WHERE id = $1", [groupId]);
+      return res.status(group.length ? 403 : 404).json({
+        error: group.length ? "Join this group to view its members." : "That group was not found.",
+      });
+    }
+    res.json(rows.map((row) => ({
+      id: row.id,
+      username: row.username,
+      nickname: row.nickname,
+      photo_url: mediaDataUrl(row.media_type, row.photo_base64),
+      online: row.online,
+      last_seen_at: row.last_seen_at,
+      native_key_registered: row.native_key_registered,
+    })));
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.get("/api/groups/:groupId/messages", requireUser, async (req, res, next) => {
   const { groupId } = req.params;
   if (!validUserId(groupId)) return res.status(400).json({ error: "Choose a valid group." });
@@ -1070,7 +1194,8 @@ app.get("/api/conversations", requireUser, async (req, res, next) => {
          SELECT CASE WHEN sender_id = $1 THEN recipient_id ELSE sender_id END AS peer_id,
                 created_at
          FROM native_inbox
-         WHERE (sender_id = $1 OR recipient_id = $1) AND expires_at > NOW()
+         WHERE (sender_id = $1 OR recipient_id = $1)
+           AND conversation_id IS NULL AND expires_at > NOW()
        ), latest AS (
          SELECT peer_id, MAX(created_at) AS last_message_at
          FROM peers
